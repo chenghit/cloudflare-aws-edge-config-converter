@@ -1,5 +1,8 @@
 # Cloudflare 到 AWS 边缘服务迁移工具 | [English](./README.md)
 
+> [!NOTE]
+> **本项目已归档，不再维护。** 代码保留原样。Cloudflare、CloudFront 和 AWS WAF 一直在更新，生成的配置部署前请先自己检查。手动迁移的话，可以参考 [`waf-design.md`](converter/references/waf-design.md) 和 [`cdn-design.md`](converter/references/cdn-design.md)，里面记录了 Cloudflare 规则怎么对应到 AWS。
+
 **通过 AI 对话，自动将 Cloudflare 配置转换为 AWS 边缘服务配置**
 
 本工具读取 Cloudflare 配置备份（由 `backup/` 目录里自带的备份脚本生成），生成可直接部署的 AWS WAF（CloudFormation）和 CloudFront（Terraform）配置——包括缓存策略、CloudFront Functions、Lambda@Edge 和 KVS 数据。

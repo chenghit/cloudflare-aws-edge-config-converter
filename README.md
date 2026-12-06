@@ -1,5 +1,8 @@
 # Cloudflare to AWS Edge Migration Tool | [中文](./README_CN.md)
 
+> [!NOTE]
+> **This project is archived and no longer maintained.** The code stays here as-is. Cloudflare, CloudFront and AWS WAF keep changing, so review anything it generates before you deploy it. If you're migrating by hand, [`waf-design.md`](converter/references/waf-design.md) and [`cdn-design.md`](converter/references/cdn-design.md) still explain how Cloudflare rules map to AWS.
+
 **Automatically convert Cloudflare configurations to AWS edge service configurations through AI conversation**
 
 This tool reads a Cloudflare configuration backup (produced by the bundled backup script in `backup/`) and generates ready-to-deploy AWS WAF (CloudFormation) and CloudFront (Terraform) configurations — including cache policies, CloudFront Functions, Lambda@Edge, and KVS data.
