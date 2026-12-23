@@ -56,12 +56,12 @@ If the user already has a backup output directory, skip straight to conversion. 
 |-----------|------|-------------|
 | `waf-pipeline.sh` | Bash script | Single entry point — runs all steps below in sequence |
 | `waf-analyze-ip.py` | Python | IP Lists + IP Access Rules → IR JSON |
-| `waf-analyze-custom.py` | Python | Custom Rules → IR JSON (expression parser + convertibility + host scope) |
-| `waf-analyze-rate.py` | Python | Rate-Limiting Rules → IR JSON (rate calculation + host scope) |
+| `waf-analyze-custom.py` | Python | Custom Rules → IR JSON (expression parser + convertibility) |
+| `waf-analyze-rate.py` | Python | Rate-Limiting Rules → IR JSON (rate calculation) |
 | `waf-merge-ir.py` | Python | Merge 3 batch IR files |
 | `waf-count-validate.py` | Python | Verify rule counts match source |
 | `waf-validate-ir.py` | Python | Round-trip validation + consistency checks |
-| `waf-split-by-host.py` | Python | Split IR by domain — strip host conditions, re-derive scope-down |
+| `waf-split-by-host.py` | Python | One rule set per domain: evaluates host conditions for that domain and drops rules that cannot match |
 | `waf-generate-cfn.py` | Python | IR JSON → CloudFormation template (legacy or per-domain WebACLs) |
 | `waf-verify-wcu.py` | Python | Optional pre-deploy: reconcile rule-group Capacity vs AWS CheckCapacity (needs a profile) |
 
@@ -81,6 +81,12 @@ If the user already has a backup output directory, skip straight to conversion. 
 | `cdn-validate-js.py` | Python | Validates generated JS files (all domains) |
 
 **All CDN stages are deterministic Python scripts.** No LLM subagents are used.
+
+### Report
+
+| Component | Type | Description |
+|-----------|------|-------------|
+| `generate-report.py` | Python | Reads the output of both pipelines → `migration-report.html`, the one document the user opens |
 
 ## Workflow
 
@@ -152,7 +158,7 @@ Count the zone directories in the resolved root (subdirectories other than `acco
 **Repeated backups of the same zone (multi-timestamp):** if the user backed up the same zone more than once into the same tree, scripts automatically use the **newest** timestamp and print `WARNING: N backups of <file> found; using newest (<timestamp>)` to stderr. This is not an error — but **relay it to the user** ("Found N backups; I used the newest, {timestamp}") so they can correct you if they meant an older one.
 
 If the user requests CDN full pipeline (Terraform generation), also check for:
-- `$OUT/cloudflare-to-aws-cdn/domain_scope.json` — if it exists, pipeline can start from Stage 3
+- `$OUT/cloudflare-to-aws-cdn/ir/domain_scope.json` — if it exists, pipeline can start from Stage 3
 
 ### Step 2b: Initialize CDN output directory (CDN pipeline only)
 
@@ -179,6 +185,12 @@ Skip this step if `$OUT/cloudflare-to-aws-cdn/` already exists (resuming a previ
 
 No LLM subagents are used. All stages are Python scripts invoked via `execute_bash`.
 
+Before the first pipeline of a run, delete the reports of an earlier run, so the user cannot open an old one by mistake:
+
+```bash
+rm -f "$OUT"/migration-report*.html
+```
+
 ---
 
 #### WAF pipeline:
@@ -191,7 +203,7 @@ No LLM subagents are used. All stages are Python scripts invoked via `execute_ba
      - User says keep → skip to Step 4 (report results).
    - If it does not exist → proceed.
 
-2. Check IR version compatibility: if `$OUT/cloudflare-to-aws-waf/waf_ir.json` exists, check for `conditions` field in the first custom rule. If absent (old format), delete the directory and re-run.
+2. Check IR version compatibility: if `$OUT/cloudflare-to-aws-waf/waf_ir.json` exists directly in that folder (newer versions write it to `ir/`), the output comes from an older version. Tell the user, delete the directory and re-run.
 
 3. Run the pipeline:
    ```bash
@@ -203,8 +215,8 @@ No LLM subagents are used. All stages are Python scripts invoked via `execute_ba
    - `STATUS: OK` → proceed to Step 4.
    - `STATUS: BLOCKED` → the template WAS written but exceeds an AWS hard cap (see `BLOCKED_ITEMS`: WCU>5000, or a rule too big to pack) and will be rejected at deploy. Report `BLOCKED_ITEMS`/`CONTEXT` to the user, tell them to simplify the named WebACL/rule (or split affected hosts) and re-run. Do NOT present it as ready to deploy.
    - `STATUS: FATAL` / `STATUS: ERROR` → report the `CONTEXT` field to the user and stop.
-   - `POST_ACTION` field → if present, follow the instruction. Multi-line values use 2-space indented continuation lines. If the instruction says "exactly as-is", print the content verbatim without translation or modification. A single `POST_ACTION` may instruct multiple steps (e.g. print a warning AND translate the README for non-English users) — perform all of them.
-   - `VERIFY_WCU_CMD` field → an OPTIONAL pre-deploy WCU reconciliation (needs an AWS profile). Mention it to the user as available; only run it if they provide a profile. Local WCU is calculator-exact, so skipping it is safe.
+   - `POST_ACTION` field → if present, follow the instruction. Multi-line values use 2-space indented continuation lines. If the instruction says "exactly as-is", print the content verbatim without translation or modification. A single `POST_ACTION` may instruct multiple steps (e.g. report the summary AND run the report script) — perform all of them.
+   - `VERIFY_WCU_CMD` field → an OPTIONAL pre-deploy WCU reconciliation (needs an AWS profile). Mention it to the user as available; only run it if they provide a profile. The WCU numbers are a local calculation.
 
 ---
 
@@ -268,7 +280,7 @@ python3 "$REPO/converter/scripts/cdn-validate-final.py" "$OUT/cloudflare-to-aws-
 Check exit code:
 - 0 → all PASS, proceed to Stage 7
 - 1 → some FAIL. Read `$OUT/cloudflare-to-aws-cdn/ir/validation/final/{hostname}-v2.json`:
-  - If ALL errors are about missing `dedup_manifest.json` or `conversion_report.md` → re-run Stage 5
+  - If ALL errors are about missing `dedup_manifest.json` or `cdn_summary.json` → re-run Stage 5
   - Otherwise → pipeline bug, stop and tell user to file a GitHub issue
 
 **Stage 7: Shared Terraform Policies** (Python script, no LLM)
@@ -325,70 +337,33 @@ Parse the `---RESULT---` block:
 
 ---
 
-### Step 4: Report results
+### Step 4: Write the report
 
-After the pipeline completes, summarize what was done and where output files were generated.
+Run this once after the last pipeline, also when a pipeline ended with `BLOCKED`, `ERROR` or `FATAL`. In the multi-zone flow, run it once per zone.
 
-**For the WAF pipeline**, report:
-- Number of rules converted (custom + rate-limiting + IP access)
-- Number of non-convertible rules (list each with reason)
-- WCU total and whether it exceeds 1,500 (extra charges) or 5,000 (hard limit)
-- Path to generated CloudFormation template
-- Any warnings from the generator
+```bash
+python3 "$REPO/converter/scripts/generate-report.py" "$OUT"
+```
 
-After the summary, refer the user to the generated deployment README for deployment instructions:
+It writes `$OUT/migration-report.html` for whichever of WAF and CDN has output. The page contains the results, everything that needs attention, and deployment steps that fit this configuration. Never write your own deployment commands. If a pipeline runs again, run this script again.
 
-> See `$OUT/cloudflare-to-aws-waf/README_aws-waf-deployment.md` for deployment steps, quota usage, and post-deployment checklist.
-
-The README contains deployment commands adapted to the template size (direct upload vs S3 bucket vs multi-stack split). Do NOT hardcode deployment commands — always refer to the README.
-
-**Step 4b: Translate deployment README (non-English users)**
+**Step 4b: Translate the report (users who do not work in English)**
 
 **CRITICAL — do NOT skip this step if the user's message is not in English.**
 
-If the user's message is not in English, read `$OUT/cloudflare-to-aws-waf/README_aws-waf-deployment.md`, translate it to the user's language, and save as `$OUT/cloudflare-to-aws-waf/README_aws-waf-deployment_{lang}.md` (e.g., `_CN.md`, `_JA.md`). Keep the original English version as-is.
+Copy `$OUT/migration-report.html` to `$OUT/migration-report_{lang}.html` (e.g. `_CN`, `_JA`) and translate the headings, explanations and deployment steps in the copy. Set the `lang` attribute of `<html>`. Leave rule names, expressions, field names, host names, commands and everything inside `<code>` or `<pre>` as they are. Do not add, drop or merge rows. Keep the English page.
 
-**For the CDN full pipeline**, include a summary table showing:
-- Number of domains processed successfully
-- Number of domains SKIPPED (V1 failure after retry) — list each with failure reason
-- Number of domains with SIZE_EXCEEDED (JS exceeded 10KB CFF limit) — list each
-- Number of CloudFront distributions generated
-- Number of shared policies created (cache, origin request, response headers)
-- Number of CloudFront Functions generated
-- Any domains or rules that could not be automatically converted (link to `conversion_report.md`)
-- Path to generated Terraform files
+**Step 4c: Tell the user**
 
-After the summary table, include deployment instructions:
-```
-## Next Steps: Deploy
+Open with the path of the page (the translated one if there is one). Then summarize in a few lines:
 
-1. Set your AWS profile (must have CloudFront, Lambda, IAM, and ACM permissions):
-   export AWS_PROFILE=<your-profile-name>
+- The status of each pipeline, and anything that blocks deployment
+- WAF: how many rules were converted, partly converted and not converted. Name the partly converted rules, because they match different traffic than on Cloudflare
+- WAF: WebACLs above 1,500 WCU (extra charges) or above 5,000 (cannot be deployed)
+- CDN: domains converted, and every domain that was excluded, skipped or failed (`SIZE_EXCEEDED`), with the reason
+- What the user has to do before deployment, for example ACM certificates or quota increases
 
-2. Fill each domain's ACM certificate ARN (matches ISSUED us-east-1 certs by SAN
-   coverage — a multi-level subdomain like app.eu.example.com needs its own
-   *.eu.example.com SAN, not just *.example.com):
-   cd cloudflare-to-aws-cdn/terraform && ./resolve-certs.py
-   (writes each domain's domains/<san>/certs.auto.tfvars.json, which Terraform
-   auto-loads; stops and lists exactly what to provision if any host has no
-   covering cert; override a pick with `terraform apply -var cert_arn_<san>=arn:...`)
-
-3. Deploy shared policies first:
-   cd cloudflare-to-aws-cdn/terraform/shared && terraform init && terraform apply
-
-4. Deploy each domain:
-   cd cloudflare-to-aws-cdn/terraform/domains/<domain>/ && terraform init && terraform apply
-
-See docs/deployment-guide.md for the full deployment order and DNS cutover steps.
-```
-
-> **Note on deploy paths**: the generated deployment README and `conversion_report.md` contain example commands with relative paths (e.g. `cd cloudflare-to-aws-cdn/terraform/shared`). These assume the user runs them from `$OUT`. When you show deploy steps, tell the user to run them from `$OUT` (the working directory chosen at Setup), or prefix with the absolute `$OUT` path.
-
-**Step 4c: Translate CDN deployment guide (non-English users)**
-
-**CRITICAL — do NOT skip this step if the user's message is not in English.**
-
-If the user's message is not in English, read `$OUT/cloudflare-to-aws-cdn/conversion_report.md`, translate it to the user's language, and save as `$OUT/cloudflare-to-aws-cdn/conversion_report_{lang}.md` (e.g., `_CN.md`, `_JA.md`). Keep the original English version as-is.
+If the user asked only for an analysis, stop there. Otherwise point to the "Deploy" section of the page. All its commands run from `$OUT`. WAF is deployed before CDN.
 
 ## Important Rules
 

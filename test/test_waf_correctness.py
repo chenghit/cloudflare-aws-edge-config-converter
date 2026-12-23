@@ -33,6 +33,9 @@ _SCRIPTS = os.path.join(
     "converter", "scripts")
 
 
+sys.path.insert(0, _SCRIPTS)
+
+
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, os.path.join(_SCRIPTS, filename))
     mod = importlib.util.module_from_spec(spec)
@@ -323,6 +326,141 @@ with tempfile.TemporaryDirectory() as td:
     check("empty characteristics → NC", conv.get("empty-chars") == "no")
     check("absent characteristics → NC (fail-closed)", conv.get("no-chars") == "no")
     check("ip.src-only → converts", conv.get("ip-only") != "no", f"got {conv.get('ip-only')}")
+
+
+
+# ── 11. Unsupported terms, skip bookkeeping, URL normalization, multi-stack output ──
+print("== whole-rule rejection, scope_down, URL normalization ==")
+_RL = {"requests_per_period": 100, "period": 60, "characteristics": ["ip.src"]}
+
+
+def _rule(name, expr, action="block", **kw):
+    return {"description": name, "action": action, "enabled": True, "expression": expr, **kw}
+
+
+def _convert(td, custom=(), rate=(), files=None, flags=()):
+    """Run the whole WAF pipeline on a one-zone backup → (exit code, output, IR, template)."""
+    z = os.path.join(td, "cfg", "z", "t")
+    _write(f"{z}/WAF-Custom-Rules.txt", _cf_rules(list(custom)))
+    _write(f"{z}/Rate-limits.txt", _cf_rules(list(rate)))
+    for name, result in (files or {}).items():
+        _write(f"{z}/{name}", {"success": True, "result": result})
+    out = os.path.join(td, "out")
+    r = subprocess.run(["bash", os.path.join(_SCRIPTS, "waf-pipeline.sh"),
+                        os.path.join(td, "cfg"), out, *flags], capture_output=True, text=True)
+
+    def find(name):
+        for d in (out, os.path.join(out, "ir")):
+            if os.path.exists(os.path.join(d, name)):
+                return json.load(open(os.path.join(d, name)))
+    return r.returncode, r.stdout + r.stderr, find("waf_ir.json"), find("waf-cloudformation.readable.json")
+
+
+def _emitted(tpl, acl="waf-website"):
+    return next({r["Name"]: r for r in v["Properties"]["Rules"]} for v in tpl["Resources"].values()
+                if v["Properties"].get("Name") == acl)
+
+
+SKIP_ALL = {"phases": ["http_ratelimit"], "ruleset": "current"}
+with tempfile.TemporaryDirectory() as td:
+    rc, log, ir, tpl = _convert(td, custom=[
+        _rule("bad-skip", 'http.request.full_uri contains "x"', "skip", action_parameters=SKIP_ALL),
+        _rule("before", 'http.host eq "a"'),
+        _rule("skip", 'http.host eq "ok"', "skip", action_parameters=SKIP_ALL),
+        _rule("broken", 'http.host ~~ "a"'),
+        _rule("only-bot", 'cf.bot_management.score lt 30'),
+        _rule("after", 'http.host eq "b"'),
+    ], rate=[
+        _rule("full-uri", 'http.request.full_uri contains "x"', ratelimit=_RL),
+        _rule("mixed", 'http.host eq "a" and http.request.body.size gt 100', ratelimit=_RL),
+        _rule("only-list", 'ip.src in $cf.open_proxies', ratelimit=_RL),
+    ])
+    check("an unparseable rule after a skip does not abort the run", rc == 0, log[-800:])
+    if rc == 0:
+        rules = {r["name"]: r for k in ("custom_rules", "rate_limiting_rules") for r in ir[k]["rules"]}
+        got = {n: r["convertibility"] for n, r in rules.items()}
+        check("convertibility", got == {
+            "bad-skip": "no", "before": "yes", "skip": "yes", "broken": "no", "only-bot": "no",
+            "after": "yes", "full-uri": "no", "mixed": "no", "only-list": "partial"}, str(got))
+        acl = _emitted(tpl)
+        check("rejected rules are not generated",
+              not {"bad-skip", "broken", "only-bot", "full-uri", "mixed"} & set(acl), str(list(acl)))
+        check("a skip rule that is not generated does not affect later rules",
+              "skip:" not in json.dumps(acl["before"]))
+        check("rules after a generated skip honour it", "skip:" in json.dumps(acl["after"]))
+        reported = {(n["rule"], n["field"]) for n in ir["non_convertible_notes"]}
+        check("the unsupported term is reported",
+              ("mixed", "http.request.body.size gt 100") in reported, str(reported))
+        check("missing URL-Normalization.txt is reported and rfc3986 assumed",
+              ir["url_normalization"] == "rfc3986" and "not in the backup" in ir["url_normalization_note"])
+
+for zone, want in (({"type": "rfc3986", "scope": "incoming"}, ["URL_DECODE", "NORMALIZE_PATH"]),
+                   ({"type": "cloudflare", "scope": "both"}, ["URL_DECODE", "NORMALIZE_PATH_WIN"]),
+                   ({"type": "cloudflare", "scope": "none"}, ["NONE"])):
+    with tempfile.TemporaryDirectory() as td:
+        rc, log, ir, tpl = _convert(td, custom=[_rule("p", 'http.request.uri.path eq "/a"')],
+                                    files={"URL-Normalization.txt": zone})
+        got = rc == 0 and [t["Type"] for t in _emitted(tpl)["p"]["Statement"]
+                           ["ByteMatchStatement"]["TextTransformations"]]
+        check(f"URL normalization {zone} → {want}", got == want, f"{got} {log[-300:]}")
+
+_sink = io.StringIO()
+with contextlib.redirect_stdout(_sink), contextlib.redirect_stderr(_sink):
+    try:
+        _cfn.build_statement({"field": "http.unknown", "operator": "eq", "value": "a"},
+                             {"name": "r"}, {"url_normalization": None})
+        _exit = 0
+    except SystemExit as e:
+        _exit = e.code
+check("an unsupported term reaching the generator is FATAL",
+      _exit == 2 and "STATUS: FATAL" in _sink.getvalue())
+
+# A template over the size limit: each stack must resolve on its own.
+with tempfile.TemporaryDirectory() as td:
+    rc, log, ir, tpl = _convert(td, custom=[
+        _rule(f"c{i}", f"ip.src in {{192.0.2.{i}}}") for i in range(60)],
+        rate=[_rule(f"r{i}", f'http.host eq "h{i}"', ratelimit=_RL) for i in range(12)])
+    groups = [k for k, v in tpl["Resources"].items() if v["Type"].endswith("RuleGroup")]
+    check("overflow rules moved into rule groups", len(groups) >= 4, str(groups))
+    limits = _cfn.CFN_S3_LIMIT, _cfn.SPLIT_TARGET
+    _cfn.CFN_S3_LIMIT, _cfn.SPLIT_TARGET = 1000, 1000
+    split = _cfn._write_templates(tpl, _mkdir(td, "split"))
+    _cfn.CFN_S3_LIMIT, _cfn.SPLIT_TARGET = limits
+    stacks = [json.load(open(os.path.join(td, "split", f))) for f in split["files"]]
+    exports = {o["Export"]["Name"] for s in stacks for o in s["Outputs"].values() if "Export" in o}
+
+    def refs(node, key):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == key:
+                    yield v
+                else:
+                    yield from refs(v, key)
+        elif isinstance(node, list):
+            for v in node:
+                yield from refs(v, key)
+    check("split into an IP set stack and one stack per WebACL", len(stacks) == 3, str(split["files"]))
+    check("every rule group is in exactly one stack",
+          sorted(k for s in stacks for k in s["Resources"] if k in groups) == sorted(groups))
+    check("every GetAtt and DependsOn resolves inside its stack", all(
+        a[0] in s["Resources"] for s in stacks for a in refs(s, "Fn::GetAtt")) and all(
+        d in s["Resources"] for s in stacks for deps in refs(s, "DependsOn") for d in deps))
+    check("every ImportValue has an export", all(
+        i in exports for s in stacks for i in refs(s, "Fn::ImportValue")) and exports)
+
+
+names = _cfn.webacl_names_for(["a_b.com", "a.b.com", "*.b.com", "wildcard.b.com"])
+check("every domain gets its own WebACL name", len(set(names.values())) == 4, str(names))
+with tempfile.TemporaryDirectory() as td:
+    with open(os.path.join(_mkdir(td, "x"), "IP-Lists.txt"), "w") as f:
+        json.dump({"success": True, "result": [{"name": "h", "kind": "hostname", "num_items": 2}]}, f)
+    with open(os.path.join(td, "x", "List-Items-hostname-h.txt"), "w") as f:
+        json.dump({"success": True, "result": [
+            {"hostname": {"url_hostname": "*.a.com"}},
+            {"hostname": {"url_hostname": "*.b.com", "exclude_exact_hostname": False}}]}, f)
+    subprocess.run([sys.executable, os.path.join(_SCRIPTS, "waf-analyze-ip.py"), td, td], capture_output=True)
+    items = json.load(open(os.path.join(td, "waf_ir_ip.json")))["ip_lists"][0]["items"]
+    check("*.b.com includes b.com only when the list item says so", items == ["*.a.com", "*.b.com", "b.com"], str(items))
 
 
 print()

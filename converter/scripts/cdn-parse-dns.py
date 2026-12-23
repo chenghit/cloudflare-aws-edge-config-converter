@@ -10,7 +10,7 @@ Usage:
 import glob as globmod, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cdn_common import emit_result, derive_cert_domain
+from cdn_common import clear_summary, emit_result, derive_cert_domain
 
 # ── Origin classification ────────────────────────────────────────────────────
 
@@ -96,6 +96,8 @@ def main():
 
     config_path = os.path.expanduser(sys.argv[1])
     output_dir = os.path.expanduser(sys.argv[2])
+
+    clear_summary(output_dir)
 
     # Step 1: Find DNS.txt
     dns_path = find_file(config_path, "DNS.txt")
@@ -217,8 +219,9 @@ def main():
         group["hostnames"].sort()
 
     # Step 6: Write dns_manifest.yaml
-    os.makedirs(output_dir, exist_ok=True)
-    manifest_path = os.path.join(output_dir, "dns_manifest.yaml")
+    ir_dir = os.path.join(output_dir, "ir")
+    os.makedirs(ir_dir, exist_ok=True)
+    manifest_path = os.path.join(ir_dir, "dns_manifest.yaml")
 
     lines = [
         f"zone_name: {yaml_str(zone_name)}",
@@ -281,6 +284,7 @@ def main():
     scope = {
         "zone_name": zone_name,
         "backup_path": os.path.abspath(config_path),
+        "backup_timestamp": backup_timestamp,
         "domains": [
             {
                 "hostname": d["hostname"],
@@ -293,10 +297,15 @@ def main():
             for d in proxied_domains
         ],
         "cert_groups": cert_groups_out,
+        # Proxied hosts that get no distribution (shown in the migration report).
+        "excluded_domains": non_convertible + [
+            {**ex, "record_type": "CNAME",
+             "reason": "Already points to CloudFront; converting it would create a loop"}
+            for ex in cf_loop_excluded],
         "global_rules_note": "Rules without http.host condition will be applied to ALL domains during per-domain processing",
     }
 
-    scope_path = os.path.join(output_dir, "domain_scope.json")
+    scope_path = os.path.join(ir_dir, "domain_scope.json")
     with open(scope_path, "w") as f:
         json.dump(scope, f, indent=2, ensure_ascii=False)
 

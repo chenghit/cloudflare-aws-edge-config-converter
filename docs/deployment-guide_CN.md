@@ -4,17 +4,27 @@
 
 这篇文档说明各 pipeline 的输出结构和部署步骤。
 
+先打开 `migration-report.html`。里面的部署步骤是按你的配置生成的，模板名、域名和 WebACL 都已填好。本文只讲背景。
+
+```
+<输出目录>/
+├── migration-report.html           # 转换结果和部署步骤（先看这个）
+├── cloudflare-to-aws-waf/
+└── cloudflare-to-aws-cdn/
+```
+
+先部署 WAF，再部署 CDN。CDN 配置要引用 WebACL，所以 WebACL 得先建好。
+
 ## WAF Pipeline 输出
 
 ```
 cloudflare-to-aws-waf/
-├── waf_ir_ip.json                  # IP 列表 + 访问规则 IR
-├── waf_ir_custom.json              # 自定义规则 IR
-├── waf_ir_rate.json                # 限速规则 IR
-├── waf_ir.json                     # 合并后的 IR（所有规则类型）
-├── waf-cloudformation.json         # CloudFormation 模板（部署这个）
-└── README_aws-waf-deployment.md    # 自动生成的部署说明
+├── waf-cloudformation.json          # CloudFormation 模板（部署这个）
+├── waf-cloudformation.readable.json # 同样的规则，带换行，只供阅读
+└── ir/                              # 中间文件（仅调试用）
 ```
+
+模板超过 1 MB 时会分成 `waf-cloudformation-ipsets.json` 和若干个 `waf-cloudformation-webacls-<n>.json`，按这个顺序部署。
 
 ### WAF 部署
 
@@ -34,11 +44,12 @@ aws cloudformation deploy \
 
 - `Scope: CLOUDFRONT` 的 WAF 资源必须在 `us-east-1`。
 - **默认生成两个 Web ACL**——`waf-website`（搜索引擎标签 + Anti-DDoS challenge + always-on challenge）和 `waf-api-file`（Anti-DDoS challenge 禁用，block 灵敏度 MEDIUM）。rule-group overflow packer 把超出的规则移入被引用的 rule group，让每个 WebACL 保持在硬上限内（10 条速率规则、50 条引用语句）——因此引用超过 50 不再强制 per-domain 拆分。
-- **`--force-split`**：如需按其他理由拆分，可生成每个代理域名一个 WebACL（剥离 host 条件），同样走这个 packer。
+- **`--force-split`**：如需按其他理由拆分，可生成每个代理域名一个 WebACL，同样走这个 packer。
 - 若某 WebACL 的 WCU 超过 5000 硬上限，或单条规则复杂到无法装入一个 rule group，工具仍会写出模板但报告 `STATUS: BLOCKED`——**不要**部署，请简化相关规则后重跑。
-- **可选的部署前校验**：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会用 AWS `CheckCapacity` 核对每个 rule group 声明的 `Capacity`。本地 WCU 已经精确，所以这是安全网而非必需步骤；没有 profile 就直接部署。
+- **可选的部署前校验**：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会用 AWS `CheckCapacity` 核对每个 rule group 声明的 `Capacity`。WCU 数字是本地算的，有 profile 的话建议跑一次；没有就直接部署。
 - 所有托管规则使用 Count 模式做初始监控。确认没有误报后再切换到 Block。
-- 查看 `README_aws-waf-deployment.md`（自动生成）了解规则备注、WCU 汇总和不可转换项。
+- 要让 distribution 受 WAF 保护，把 WebACL 的 ARN 填到该域名 `main.tf` 里 `module` 块的 `web_acl_id`。报告里有现成命令。`aws wafv2 associate-web-acl` 不支持 CloudFront。
+- 报告列出了部分转换和没有转换的规则。部署前请先读[部分转换的规则](./limitations_CN.md#部分转换的规则)。
 
 ---
 
@@ -46,10 +57,7 @@ aws cloudformation deploy \
 
 ```
 cloudflare-to-aws-cdn/
-├── dns_manifest.yaml                # 解析后的 DNS 记录
-├── domain_scope.json                # 验证后的域名配置
-├── conversion_report.md             # 无法转换的规则 + 警告
-├── ir/                              # 中间表示（仅调试用）
+├── ir/                              # 中间文件（仅调试用）
 │   ├── accumulator/                 # 每个域名 finalization 前的 IR
 │   ├── final/                       # 排序、去重后的 IR
 │   └── validation/                  # V1, V2, V3 验证报告
@@ -135,7 +143,7 @@ python3 test-cdn-rules.py d111111abcdef8.cloudfront.net
 
 ### CDN 注意事项
 
-- **部署前先看 `conversion_report.md`**。里面列了所有无法转换的规则，可能需要手动处理。
+- **部署前先看 `migration-report.html`**。没有转换的内容、转换后行为不同的内容，都列在里面。
 - **`ir/` 目录仅用于调试。** 部署不需要它。里面是转换过程中用到的中间表示和验证报告。
 - **共享 module（`modules/cloudfront_distribution/`）别改。** 它是通用 wrapper——所有域名特定配置都在各域名的 `main.tf` 里。
 - **CloudFront Functions 有 10KB 硬大小限制。** 即使压缩后仍超限，则整个域名会报告 `SIZE_EXCEEDED` 交由人工处理——工具不会把 viewer 逻辑拆到 Lambda@Edge（viewer 事件只用 CloudFront Functions）。请简化/拆分该 host 的 Cloudflare 规则，或删除放不下的规则。

@@ -123,7 +123,7 @@ def _check_ip_list(list_name, ip_lists):
             f"IP list '{list_name}' contains CIDR ranges; CFF event.viewer.ip "
             "cannot perform CIDR matching. Use AWS WAF IP set with Count action "
             "+ custom header to pass match result to CloudFront Function. "
-            "See 'WAF + Custom Header Pattern' in conversion_report.md"
+            "See 'WAF + Custom Header Pattern' in the migration report"
         )
     return ips, None
 

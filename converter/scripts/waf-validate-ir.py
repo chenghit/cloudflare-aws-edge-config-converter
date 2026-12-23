@@ -98,7 +98,7 @@ def main():
                               f"skip_all_remaining_custom_rules scope-down")
             if "skip:all_remaining_custom_rules" in rule.get("labels", []):
                 skip_all_seen = True
-        else:
+        elif rule.get("convertibility") != "no":  # a rule that is not generated needs none
             expected = skip_all_seen
             actual = rule.get("scope_down", {}).get("skip_all_remaining_custom_rules", False)
             if actual != expected:

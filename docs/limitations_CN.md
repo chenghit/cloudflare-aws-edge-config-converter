@@ -52,7 +52,7 @@ Cloudflare 把完整请求转发给源站；CloudFront 则会剥掉一切不在 
 | Page Rules (legacy) | Cloudflare 已弃用。先迁移到现代规则类型，再用本工具。 | Cloudflare 迁移指南 |
 | Snippets | 跑在 Cloudflare V8 runtime 上的 JavaScript 代码。虽然 Snippets 不能用存储绑定（KV、D1、R2、DO），但可以用 `fetch()`（子请求）、`HTMLRewriter` 和 `request.body`——这些在 CloudFront Functions 中都不可用。只操作 headers、URL 和 cookies 的 Snippets 理论上可以转换，但这些用例已经被 Cloudflare 的声明式规则类型（Redirect Rules、Transform Rules 等）覆盖，本工具已经在转换这些规则。用了 `fetch()`、`HTMLRewriter` 或 body 访问的 Snippets 需要 Lambda@Edge。 | 逐个评估每个 Snippet。简单的 header/URL 逻辑 → CloudFront Functions。`fetch()` 或 `HTMLRewriter` → Lambda@Edge。`request.cf.botManagement` → AWS WAF Bot Control。 |
 | Workers | 带完整 Cloudflare 平台绑定（KV、Durable Objects、R2、D1、Queues 等）的 TypeScript/JavaScript。任意业务逻辑，需要理解意图才能重写。 | Lambda@Edge 处理请求/响应。复杂的 Workers 可能需要 CloudFront 后面挂独立 Lambda，或完全重写应用。 |
-| URL Normalization | CloudFront 默认按 RFC 3986 标准化 URI，不需要转换。 | N/A |
+| URL Normalization | CloudFront 没有这个设置。它在选择 cache behavior 时会自己规范化路径。 | WAF 规则改用 text transformation，见 [WAF 规则里的 URL 路径规范化](#waf-规则里的-url-路径规范化) |
 | Managed Transforms（True-Client-IP 和 security headers 除外） | Cloudflare 专有功能。 | CloudFront 原生等价物（如果有的话） |
 | Trace | Cloudflare 专有测试功能。 | CloudWatch Logs、CloudFront real-time logs |
 
@@ -61,7 +61,7 @@ Cloudflare 把完整请求转发给源站；CloudFront 则会剥掉一切不在 
 | 设置 | 规则类型 | 原因 | 替代方案 |
 |---------|-----------|--------|-------------|
 | `ip.src` / `ip.src in` 条件 | Cache Rules、Compression Rules | CloudFront Functions 无法控制缓存或压缩决策 | AWS WAF IP 规则 |
-| `ip.src in $list_name`（含 CIDR） | 所有规则类型 | CFF `event.viewer.ip` 是单个 IP，无法做 CIDR 匹配 | AWS WAF IP set + Count action + 自定义 header（见 conversion_report.md 中的 WAF + Custom Header Pattern） |
+| `ip.src in $list_name`（含 CIDR） | 所有规则类型 | CFF `event.viewer.ip` 是单个 IP，无法做 CIDR 匹配 | AWS WAF IP set + Count action + 自定义 header（见 `migration-report.html` 中的 WAF + Custom Header Pattern） |
 | `serve_stale` (SWR/SIE) | Cache Rules | CloudFront cache policy 没有对应项 | Origin `Cache-Control: stale-while-revalidate`（有限支持） |
 | `origin_error_page_passthru` | Cache Rules | 需要 Lambda@Edge 拦截 origin 错误 | Lambda@Edge origin-response |
 | 自定义错误带**任何** inline content（`content`） | Custom Error Rules | CloudFront 原生 `custom_error_response` 没有 inline body，工具不再生成 CFF+KVS 内联错误页（该路径已退役） | 将错误页面部署为 origin 上的静态文件 + `response_page_path` |
@@ -126,8 +126,7 @@ CloudFront path patterns 只支持 `*` 和 `?` 通配符——不支持 regex。
 
 不可转换的项目**不会被静默丢弃**。Pipeline 会：
 1. 在 IR 中记录每一项，附带 `reason` 字符串
-2. 汇总到 `conversion_report.md`（由 finalizer 生成）
-3. 报告按域名和规则类型分组，方便人工审查
+2. 列进 `migration-report.html`，按规则和原因归类，并写明涉及的域名
 
 ## WAF Pipeline——不能转换的内容
 
@@ -137,6 +136,61 @@ CloudFront path patterns 只支持 `*` 和 `?` 通配符——不支持 regex。
 | Cloudflare 托管 **List**（`$cf.*`） | Cloudflare 自己维护的 IP 情报，不可导出 | AWS managed rule groups（见下文） |
 | API Abuse Detection | Cloudflare 专有 ML 功能 | AWS WAF Bot Control + 自定义规则 |
 | SaaS / mTLS 配置 | 架构根本不同 | 需要手动设计 |
+
+### 部分转换的规则
+
+有些 Cloudflare 字段 AWS WAF 没法匹配，比如 `cf.bot_management.*`（`ja3_hash` 和 `ja4` 除外）、`cf.waf.score`、`$cf.*` 托管 List。遇到这些字段，转换器会删掉用到它们的条件，保留规则的其余部分。报告把这类规则列为"部分转换"，并写明删了哪些字段。
+
+删掉条件以后，规则命中的请求就和 Cloudflare 上不一样了。看这个例子：
+
+```
+http.host eq "shop.example.com" and cf.bot_management.score lt 30
+```
+
+在 Cloudflare 上，它拦的是疑似机器人。转换后只剩 `http.host eq "shop.example.com"`，动作又是 `block`，结果这个域名的所有访客都会被拦。**部署前请逐条检查部分转换的规则。**
+
+下表里 `X` 是被删掉的条件。在 `and` 里面，只要某个括号含有 `X`，整个括号都会删掉。
+
+| Cloudflare 表达式 | AWS 规则的命中范围 |
+|---|---|
+| `A and X` | 变大，剩下 `A` |
+| `A or X` | 变小，剩下 `A` |
+| `not (A and X)` | 变小，剩下 `not A` |
+| `not (A or X)` | 变大，剩下 `not A` |
+| `B and (含 X 的括号)` | 变大，剩下 `B` |
+| `not (B and (含 X 的括号))` | 变小，剩下 `not B` |
+| 只有 `X` 的限速规则 | 变大，所有 IP 的请求都计数 |
+| 只有 `X` 的自定义规则 | 不生成 |
+
+影响取决于规则的动作：
+
+| 动作 | 范围变大 | 范围变小 |
+|---|---|---|
+| 拦截、challenge | 正常请求被拦或被 challenge | 部分请求拦不住了 |
+| skip、allow | 更多请求绕过后面的规则 | 原本放行的请求会走到后面的规则，可能被拦 |
+| 限速 | 计数的请求变多，客户端更早触发限速 | 计数的请求变少，客户端更晚触发限速 |
+| log | 记录变多，不影响流量 | 记录变少 |
+
+有一个例外：国家集合里的 `T1`（Tor）和 `XX`（未知）在 AWS WAF 上没有对应的国家代码，转换器只删这两个代码，集合里的其他国家保留。报告把这类规则列在 "Converted rules with small differences" 里。
+
+### 整条不转换的规则
+
+只有 AWS 无法匹配的字段才会单独删掉。下面几种情况，整条规则都不转换，并列在报告里：
+
+- 用了 `http.request.full_uri`。Cloudflare 的这个字段包含域名和 query string，AWS WAF 没有对应字段。
+- 用了转换器不认识的字段、运算符或函数。请求体字段（`http.request.body.*`）也算在内。
+- 表达式解析失败，或者动作在 AWS 上没有对应。
+- 限速的计数方式 AWS 做不到，见[会改变的速率限制语义](#会改变的速率限制语义)。
+
+### WAF 规则里的 URL 路径规范化
+
+Cloudflare 默认先规范化路径，再执行规则。AWS WAF 看到的路径基本就是客户端发来的原样，所以只匹配 `/admin` 的规则会漏掉 `/%61dmin`。转换器会读取备份里的 `URL-Normalization.txt`，给路径条件加上对应的 text transformation。`raw.http.request.uri.path` 的条件仍然匹配原始路径。少数特殊路径的结果还是会不同：
+
+- Cloudflare 只解码字母、数字和 `- . _ ~`，AWS WAF 解码所有编码字符。
+- AWS WAF 会合并连续的斜杠，Cloudflare 的 `rfc3986` 设置不会。
+- 路径以 `/.` 或 `/..` 结尾时，AWS WAF 会去掉最后的斜杠。
+- `url_decode(..., "r")` 在 Cloudflare 上反复解码，在 AWS 上只解码一次。
+- 要匹配字面的 `%`、`+` 或 `//` 时，只做部分规范化或不做。报告会列出这些规则。
 
 ### Cloudflare 托管 List（`$cf.*`）
 
@@ -153,7 +207,7 @@ Cloudflare 提供 5 个**托管 IP List**——它自己维护的 IP 威胁情�
 工具对引用了托管 List 的规则的处理方式：
 
 - 该托管 List 条件会从规则里**丢弃**，并在转换报告里记录（带上面的 AWS 等价物）——不会被静默保留成空匹配或字面匹配。
-- 如果托管 List 只是规则的**一个分支**（如 `... and ip.src in $cf.vpn`），规则其余部分照常转换（该分支被剪掉，规则变成 *partial*）。
+- 如果托管 List 只是规则的**一个分支**（如 `... and ip.src in $cf.vpn`），规则其余部分照常转换（这个分支会被删掉，见[部分转换的规则](#部分转换的规则)）。
 - 如果它是某条**限速**规则的**全部**条件，限速会保留但变成无条件（限速永远可转换，只丢失托管 List 的 scope-down）。如果它是某条 **block/challenge** 自定义规则的全部条件，该规则会被丢弃——相应防护改由生成的 WebACL 已包含的 **Amazon IP reputation** 和 **Anti-DDoS** managed rule group 覆盖。请查看报告，如需更严格的覆盖，部署后再加上 **Anonymous IP list** managed rule group。
 
 ### AWS WAF 硬上限与工具的处理方式
@@ -164,7 +218,7 @@ AWS 对每个 WebACL 强制若干**不可提高**的上限（Service Quotas、Su
 |------|------|-------------|
 | 每 WebACL 速率规则数 | 10 | 超出的速率规则被打包进被引用的 **rule group**（每组 ≤4 条），不计入这 10 条。 |
 | 每 WebACL 引用语句数 | 50（IP set + regex set + rule group + **托管规则组**引用都计入） | 超出的 IP set 引用被打包进 rule group；WebACL 每个 group 只算 1 条引用。 |
-| 每 WebACL 的 WCU | 5000（超过 1500 产生额外费用） | 从组装好的模板精确计算。若某 WebACL 超过 5000，工具报告 `STATUS: BLOCKED`——打包无法降低，必须简化规则。 |
+| 每 WebACL 的 WCU | 5000（2027 年 1 月 31 日前，超过 1500 要额外付费；2027 年 2 月 1 日起不再按 WCU 收费，但超过 2500 要通过 Service Quotas 申请提额） | 根据组装好的模板在本地计算。若某 WebACL 超过 5000，工具报告 `STATUS: BLOCKED`——打包无法降低，必须简化规则。 |
 | 每个 rule group | ≤4 速率规则、≤50 引用、≤5000 WCU | packer 每组填到 ≤4 速率规则 / ≤50 引用、以及 **4500 WCU 预算**（5000 上限减去安全余量），超过就开新组。 |
 
 packer 保留 Cloudflare 固定的阶段顺序（custom → rate → managed），并在规则移入 rule group 时把 label key 改写成正确形式。因此即使配置引用远超 50 个 IP set，默认输出仍是 **2 个 WebACL**——50 引用上限不再强制 per-host 拆分。只有当某 WebACL 的 WCU 超过 5000、或单条规则复杂到无法装入一个 rule group 时才无法部署（`STATUS: BLOCKED`，模板仍会写出供检查）。

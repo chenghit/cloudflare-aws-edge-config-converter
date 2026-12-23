@@ -137,6 +137,14 @@
    然后重新 `terraform apply`。
 
 
+## WAF 规则命中的请求和 Cloudflare 不一样
+
+**问题**：部署后，某条规则拦了正常请求，或者放过了 Cloudflare 会拦的请求。
+
+**原因**：多半是这条规则只转换了一部分。有些 Cloudflare 字段 AWS WAF 没法匹配，转换器删掉了用到它们的条件。
+
+**解决办法**：打开 `migration-report.html`，在 "Partly converted rules" 里找这条规则，表里有删掉的字段和原始表达式。具体影响见[部分转换的规则](./limitations_CN.md#部分转换的规则)。先把规则改成 Count，再补上替代方案，比如加一个托管规则组。如果这里没有，再看 "Converted rules with small differences"。
+
 ## WAF CloudFormation "重复资源"错误
 
 **问题**：`aws cloudformation deploy` 失败，报错 `some resource in your request is a duplicate of an existing one`
@@ -216,4 +224,4 @@ aws cloudformation delete-stack \
 
 `BLOCKED_ITEMS` 会指明具体的 WebACL/规则和原因。修复源配置后重跑 pipeline——不要手改模板。
 
-**部署前可选的 WCU 核对**：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会对每个 rule group 调用 AWS `CheckCapacity`，若 AWS 算出的数不同则修正声明的 `Capacity`（只改这个整数，绝不改规则逻辑）。本地 WCU 已经精确，所以这是安全网——没有 profile 就跳过。
+**部署前可选的 WCU 核对**：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会对每个 rule group 调用 AWS `CheckCapacity`，若 AWS 算出的数不同则修正声明的 `Capacity`（只改这个整数，绝不改规则逻辑）。报告里的 WCU 是本地算的，没有 profile 可以跳过这一步。

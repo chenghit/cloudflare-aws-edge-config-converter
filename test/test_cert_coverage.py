@@ -143,7 +143,7 @@ def test_end_to_end():
         rc, log = run("cdn-parse-dns.py", os.path.join(tmp, "backup"), out)
         check("parse-dns OK", "STATUS: OK" in log, log[-400:])
 
-        scope = json.load(open(os.path.join(out, "domain_scope.json")))
+        scope = json.load(open(os.path.join(out, "ir", "domain_scope.json")))
 
         # Correct per-depth grouping — NOT one *.example.com bucket. The
         # 5-label host's same-level wildcard replaces its LEFTMOST label only:

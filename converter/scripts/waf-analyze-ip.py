@@ -12,7 +12,8 @@ Exit codes: 0 = OK, 1 = error.
 import json, sys, os, glob, ipaddress, re
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from waf_common import load_backup_json, backup_list, fatal
+from waf_common import (backup_source, load_backup_json, backup_list, fatal, unsupported_terms,
+                        reject_unsupported, load_url_normalization)
 
 
 # ── IP classification ────────────────────────────────────────────────────────
@@ -128,8 +129,8 @@ def process_ip_lists(config_path):
             continue
 
         if kind == "hostname":
-            # Hostname lists ARE convertible: `http.host in $list` → an OR of
-            # exact host-header matches (same as an inline `http.host in {...}`).
+            # Hostname lists ARE convertible: `http.host in $list` → an OR of host-header
+            # matches. *.example.com covers subdomains only, unless the item says otherwise.
             if num_items == 0:
                 result.append({"name": name, "kind": kind, "conversion": "empty"})
                 continue
@@ -146,6 +147,10 @@ def process_ip_lists(config_path):
                 fatal(f"hostname list '{name}' declares {num_items} item(s) but only {len(hostnames)} "
                       f"valid hostname(s) were found in List-Items-hostname-{name}.txt — incomplete "
                       f"backup; re-run the backup")
+            hostnames += [it["hostname"]["url_hostname"][2:] for it in items
+                          if isinstance(it.get("hostname"), dict)
+                          and str(it["hostname"].get("url_hostname")).startswith("*.")
+                          and it["hostname"].get("exclude_exact_hostname") is False]
             result.append({
                 "name": name, "kind": kind, "conversion": "hostname_set",
                 "items": hostnames
@@ -245,6 +250,7 @@ def process_ip_access_rules(config_path):
 
         entry = {
             "position": i + 1,
+            "id": f"a{i + 1}",
             "name": derive_rule_name(mode, target, value),
             "mode": mode,
             "target": target,
@@ -257,7 +263,7 @@ def process_ip_access_rules(config_path):
             entry["convertibility"] = "no"
             entry["non_convertible_reason"] = f"Unknown mode: {mode}"
             non_convertible.append({
-                "rule": entry["name"],
+                "rule": entry["name"], "rule_id": entry["id"],
                 "field": f"mode:{mode}",
                 "reason": f"Unknown IP Access Rule mode: {mode}",
             })
@@ -270,7 +276,7 @@ def process_ip_access_rules(config_path):
             v6 = [a for a in addresses if is_ipv6(a)]
 
             entry["conditions"] = {"field": "ip.src", "operator": "in",
-                                   "value": "{" + " ".join(addresses) + "}"}
+                                   "value": {"set": [{"ip": a} for a in addresses]}}
             if v4 or v6:
                 # scope_tag "a{position}" makes these names globally unique, matching
                 # the c{n}/r{n} scheme the custom/rate analyzers use (see
@@ -302,17 +308,21 @@ def process_ip_access_rules(config_path):
             if asn_num:
                 entry["value"] = int(asn_num)
             entry["conditions"] = {"field": "ip.geoip.asnum", "operator": "in",
-                                   "value": "{" + asn_num + "}" if asn_num else "{0}"}
+                                   "value": {"set": [int(asn_num)] if asn_num else []}}
 
         else:
             entry["convertibility"] = "no"
             entry["non_convertible_reason"] = f"Unknown target type: {target}"
             non_convertible.append({
-                "rule": entry["name"],
+                "rule": entry["name"], "rule_id": entry["id"],
                 "field": f"target:{target}",
                 "reason": f"Unknown IP Access Rule target type: {target}",
             })
 
+        if entry["convertibility"] == "yes":
+            unsupported, _ = unsupported_terms(entry["conditions"], None)
+            if unsupported:
+                reject_unsupported(entry, unsupported, non_convertible)
         rules.append(entry)
 
     return {"count": len(rules), "rules": rules}, non_convertible
@@ -340,8 +350,14 @@ def main():
     ip_lists = process_ip_lists(config_path)
     access_result, non_convertible = process_ip_access_rules(config_path)
 
+    url_normalization, url_note = load_url_normalization(
+        find_file(config_path, "URL-Normalization.txt"))
+
     # Build output
     ir = {
+        "source": backup_source(config_path),
+        "url_normalization": url_normalization,
+        "url_normalization_note": url_note,
         "ip_lists": ip_lists,
         "ip_access_rules": access_result,
         "non_convertible_notes": non_convertible,

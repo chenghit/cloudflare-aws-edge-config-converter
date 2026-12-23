@@ -35,6 +35,9 @@ except json.JSONDecodeError as e:
     sys.exit(1)
 
 merged = {
+    "source": ip.get("source"),
+    "url_normalization": ip["url_normalization"],
+    "url_normalization_note": ip["url_normalization_note"],
     "ip_lists": ip.get("ip_lists", []),
     "ip_access_rules": ip.get("ip_access_rules", {}),
     "custom_rules": custom.get("custom_rules", {}),

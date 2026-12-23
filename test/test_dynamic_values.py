@@ -922,7 +922,7 @@ check("W-C1c-robust uri.args[mode] in {set} carries name",
 # parser deferred to raw, the processor emitted a plain op with a raw_expression,
 # and the generator then dropped the guarded action leaving only a
 # `// NON_CONVERTIBLE` comment that neither the JS validator nor
-# conversion_report.md surfaced. Fix: _resolve_unmappable_in_condition now reports
+# the migration report surfaced. Fix: _resolve_unmappable_in_condition now reports
 # a raw condition the full parser can't structure as NON_CONVERTIBLE, so it lands
 # in the report instead of vanishing. Assert at the PROCESSOR level (the true
 # fail-visible signal), not just that the parser returned raw.
@@ -1581,7 +1581,7 @@ check("needs_cff: cross-overlap *.js op attaches to overlapping /api/* behavior"
 print("== CSP length quota (round-13 finding 2): raisable soft quota, separate from outcome ==")
 # A CSP over the DEFAULT quota (1783) but under the 8192 ceiling converts EXACT; the quota
 # validator emits a QUOTA-RAISE deploy-readiness warning at the DEFAULT quota, and suppresses
-# it when the user declares a sufficient effective quota. Drives the REAL generate_report.
+# it when the user declares a sufficient effective quota. Drives the REAL build_summary.
 _dccsp = {"hostname": "csp.example.com", "apex_domain": "example.com", "origin_type": "custom",
           "origin_content": "o.net", "sanitized_name": "csp_example_com"}
 _ircsp = _pre.process_domain("csp.example.com", _dccsp, {"response_header": [
@@ -1590,10 +1590,10 @@ _ircsp = _pre.process_domain("csp.example.com", _dccsp, {"response_header": [
          "Content-Security-Policy": {"operation": "set", "value": "x" * 3000}}}}]}, {}, {}, {})
 _pre._strip_build_internals(_ircsp)
 _mancsp, _irscsp = _fin.dedup_policies([_ircsp])
-_rep_def, _ = _fin.generate_report(_irscsp, _mancsp, [], [])
-_rep_raised, _ = _fin.generate_report(_irscsp, _mancsp, [], [], csp_quota=4000)
-_csp_line_def = [l for l in _rep_def.splitlines() if "Content-Security-Policy length" in l]
-_csp_line_raised = [l for l in _rep_raised.splitlines() if "Content-Security-Policy length" in l]
+_rep_def = _fin.build_summary(_irscsp, _mancsp, [], [])
+_rep_raised = _fin.build_summary(_irscsp, _mancsp, [], [], csp_quota=4000)
+_csp_line_def = [l for l in _rep_def["warnings"] if "Content-Security-Policy length" in l]
+_csp_line_raised = [l for l in _rep_raised["warnings"] if "Content-Security-Policy length" in l]
 check("CSP over default quota -> QUOTA-RAISE warning (default 1783)",
       "\n".join(_csp_line_def), expect_substr="QUOTA-RAISE")
 check("CSP QUOTA-RAISE routes users to AWS Support (not Service Quotas)",

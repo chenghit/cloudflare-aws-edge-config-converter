@@ -86,14 +86,14 @@ this reason.
 
 If a rule's scope can't be expressed as a single CloudFront path (e.g. a
 multi-field geo condition), or its action has no CloudFront equivalent, it's
-recorded **non-convertible in `conversion_report.md`**. The two failure modes to
+recorded **non-convertible in `migration-report.html`**. The two failure modes to
 never accept are **silent drop** (rule vanishes) and **silent widening** (a
 path/host-scoped setting applied site-wide, or a gated action firing
 unconditionally). Fail *closed* and *visible*.
 
 Cloudflare/AWS caveat worth remembering when reading results: Cloudflare's geo
 comes from IPinfo, CloudFront's from MaxMind — same field, occasionally different
-answer for edge IPs. Noted in `conversion_report.md`.
+answer for edge IPs. Noted in `migration-report.html`.
 
 ## Code map — where each decision lives
 
@@ -106,7 +106,8 @@ model decision instead of guessing; grep within the file for the specifics.
 | Expression → condition tree; host filter (include/exclude); path-pattern extraction | `cdn_expr_parser.py` |
 | Per-rule conversion + non-convertible decisions | `cdn_rule_processors.py` |
 | Host routing, host-condition stripping, behavior placement, cache rules | `cdn-preprocess.py` |
-| Policy dedup, final IR, `conversion_report.md` | `cdn-finalize.py` |
+| Policy dedup, final IR, warnings and counts (`ir/cdn_summary.json`) | `cdn-finalize.py` |
+| `migration-report.html` | `generate-report.py`, `report_cdn.py`, `report_blocks.py` |
 | Condition/action → CFF & Lambda@Edge JS; CFF↔L@E accessor switch | `cdn-generate-js.py` |
 | Distribution `main.tf`; **custom ORP attached to every behavior** | `cdn-generate-tf-scaffold.py` |
 | Shared cache/ORP/response-header policies | `cdn-generate-shared-policies.py` |

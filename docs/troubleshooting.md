@@ -137,6 +137,14 @@
    Then re-run `terraform apply`.
 
 
+## A WAF Rule Matches More or Fewer Requests Than on Cloudflare
+
+**Problem**: After deployment, a rule blocks legitimate requests, or lets requests through that Cloudflare stopped.
+
+**Cause**: Usually the rule was converted only in part. AWS WAF has no match for some Cloudflare fields, and the converter removed those conditions.
+
+**Solution**: Look for the rule under "Partly converted rules" in `migration-report.html`. The table shows the removed fields and the original expression. [Partly converted rules](./limitations.md#partly-converted-rules) explains the effect. Set the rule to Count while you add a replacement, for example a managed rule group. If the rule isn't in that table, look under "Converted rules with small differences".
+
 ## WAF CloudFormation "Duplicate Resource" Error
 
 **Problem**: `aws cloudformation deploy` fails with `some resource in your request is a duplicate of an existing one`
@@ -216,4 +224,4 @@ aws cloudformation delete-stack \
 
 `BLOCKED_ITEMS` names the specific WebACL/rule and the reason. After fixing the source, re-run the pipeline — do not hand-edit the template.
 
-**Optional WCU reconcile before deploy**: `python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` calls AWS `CheckCapacity` for each rule group and corrects the declared `Capacity` if AWS computes a different number (it only ever changes that integer, never rule logic). The local WCU is already exact, so this is a safety net — skip it if you have no profile.
+**Optional WCU reconcile before deploy**: `python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` calls AWS `CheckCapacity` for each rule group and corrects the declared `Capacity` if AWS computes a different number (it only ever changes that integer, never rule logic). The WCU numbers in the report are a local calculation. Skip this check if you have no profile.

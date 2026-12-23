@@ -307,7 +307,7 @@ def main():
         emit_result("FATAL", ACTION="FIX", CONTEXT=f"No IR files found in {ir_dir}")
 
     # Load manifest once (if exists)
-    manifest_path = os.path.join(output_dir, "cff_dedup_manifest.json")
+    manifest_path = os.path.join(output_dir, "ir", "cff_dedup_manifest.json")
     manifest = None
     if os.path.exists(manifest_path):
         with open(manifest_path) as f:
@@ -345,8 +345,8 @@ def main():
             f"({', '.join(s3_hosts)}): the generated OAC is only the CloudFront side. "
             f"After `terraform apply`, the user MUST add an S3 bucket policy allowing "
             f"cloudfront.amazonaws.com with the distribution ARN (AWS:SourceArn), or S3 "
-            f"returns 403 for every request. Exact policy JSON is in conversion_report.md "
-            f"('Post-Deployment: S3 Bucket Policy'). Tell the user this is required. "
+            f"returns 403 for every request. The exact policy JSON is in migration-report.html "
+            f"('S3 bucket policy'). Tell the user this is required. "
             f"(S3 website-endpoint origins instead need public read access — no OAC.)")
 
     # Build the DEPLOY_SUMMARY from cdn_summary.json (written by cdn-finalize +
@@ -371,6 +371,14 @@ def main():
                             f"blockers. Re-run Stage 5 (cdn-finalize) and Stage 8 "
                             f"(cdn-generate-js) before this step. Refusing to report "
                             f"STATUS: OK without it.")
+    # Record the outcome: generate-report.py reads it, and its absence marks an
+    # unfinished run (cdn-finalize rewrites the summary without it).
+    _s["js_validation"] = {"passed": pass_count, "failed": [
+        {"hostname": r["hostname"],
+         "checks": [c["name"] for c in r["checks"] if c["status"] == "FAIL"]}
+        for r in results if r["overall_status"] == "FAIL"]}
+    with open(os.path.join(os.path.expanduser(output_dir), "ir", "cdn_summary.json"), "w") as f:
+        json.dump(_s, f, indent=2, ensure_ascii=False)
     # _s is a validated dict (possibly empty). The stats line only renders when
     # the summary actually carries the fields — an empty-but-valid {} shouldn't
     # surface a literal "Domains: ?, unique policies: ?…" line. The ACM blocker
@@ -382,7 +390,7 @@ def main():
                              f"KVS stores: {_s.get('kvs_total','?')}")
     if _s.get("non_convertible_items"):
         summary_lines.append(f"{_s['non_convertible_items']} non-convertible item(s) — "
-                             f"see conversion_report.md.")
+                             f"see migration-report.html.")
     if _s.get("skipped_domains"):
         summary_lines.append(f"SKIPPED domains: {', '.join(_s['skipped_domains'])}")
     # Warnings from cdn-finalize / cdn-generate-js already carry their own action
@@ -426,7 +434,7 @@ def main():
     if s3_step:
         summary_lines.append("PRE-DEPLOY ACTION — S3-origin domains need a manual S3 bucket "
                              "policy for the CloudFront OAC (else 403); policy JSON in "
-                             "conversion_report.md. See POST_ACTION.")
+                             "migration-report.html. See POST_ACTION.")
 
     # POST_ACTION is a scalar: first line is the mandatory-and-ordered directive,
     # then dynamically-numbered steps as continuation lines (emit_result indents
@@ -444,7 +452,7 @@ def main():
     if s3_step:
         steps.append(s3_step)
     steps.append(
-        "If user language is not English, translate conversion_report.md to that language as conversion_report_{lang}.md.")
+        "Run generate-report.py to write migration-report.html (SKILL.md Step 4).")
     # Number them here so every step (incl. the S3 one) is numbered and the count
     # is correct regardless of which optional steps are present.
     post_action = "Do ALL of the following, in order:\n" + "\n".join(

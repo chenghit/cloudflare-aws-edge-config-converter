@@ -22,8 +22,8 @@ def load_ir(final_dir, hostname):
         return json.load(f)
 
 
-def load_manifest(shared_dir):
-    path = os.path.join(shared_dir, "dedup_manifest.json")
+def load_manifest(ir_dir):
+    path = os.path.join(ir_dir, "dedup_manifest.json")
     with open(path) as f:
         return json.load(f)
 
@@ -1067,10 +1067,9 @@ def main():
 
     output_dir = os.path.expanduser(sys.argv[1])
     final_dir = os.path.join(output_dir, "ir", "final")
-    shared_dir = os.path.join(output_dir, "shared")
     tf_domains_dir = os.path.join(output_dir, "terraform", "domains")
 
-    manifest = load_manifest(shared_dir)
+    manifest = load_manifest(os.path.join(output_dir, "ir"))
 
     json_files = sorted(f for f in os.listdir(final_dir) if f.endswith(".json"))
     if not json_files:

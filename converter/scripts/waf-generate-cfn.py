@@ -17,7 +17,11 @@ still written so the user can inspect it, then simplify + re-run).
 Exit codes: 0 = OK or BLOCKED (template written either way), 2 = fatal (no
 deliverable, e.g. stack exceeds the CloudFormation resource limit).
 """
-import copy, json, sys, os, re, math
+import copy, glob, json, sys, os, re, math
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from waf_statements import (RefCounter, Unsupported, conditions_to_statement, placeholder_effect,
+                            flatten_statements)
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -26,11 +30,7 @@ WARN_WCU = 1500
 MAX_REF_STATEMENTS = 50
 MAX_RATE_RULES = 10
 MAX_IP_SET_SIZE = 10000
-MAX_ASN_PER_STATEMENT = 100
 MAX_STACK_RESOURCES = 500
-MAX_REGEX_LEN = 200
-MAX_STRING_MATCH_LEN = 200
-STRING_SET_REGEX_THRESHOLD = 3
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -55,36 +55,16 @@ def sanitize_rule_name(name):
     return result[:128]
 
 
-def glob_to_regex(pattern, case_insensitive=True):
-    """Convert a Cloudflare wildcard pattern to a regex."""
-    # Escape regex metacharacters except *
-    escaped = ''
-    for ch in pattern:
-        if ch == '*':
-            escaped += '.*'
-        elif ch in r'\.+?^${}()|[]':
-            escaped += '\\' + ch
-        else:
-            escaped += ch
-    regex = f'^{escaped}$'
-    if case_insensitive:
-        regex = f'(?i){regex}'
-    return regex
-
-
 def is_ipv6(addr):
     return ':' in addr.split('/')[0]
 
 
 # ── WCU calculation ───────────────────────────────────────────────────────────
-# Authoritative per-statement WCU model (AWS WAF Developer Guide, dual-source +
-# internal-wiki confirmed, cross-checked against a real CheckCapacity example =
-# 15 WCU). A local per-statement sum is a SAFE UPPER BOUND: AWS may charge once
-# for a text transformation shared across rules in the same WebACL/rule group,
-# so the real (CheckCapacity) total is ≤ this sum. Over-estimating never fails a
-# deploy — which is exactly what we want for packing under the 5000 ceiling.
-# Verify the final packed rulesets with `aws wafv2 check-capacity` (see the
-# WCU-verification RESULT protocol) for the tightest numbers.
+# Per-statement WCU model from the AWS WAF Developer Guide, cross-checked against
+# CheckCapacity. A text transformation chain is charged once per container (WebACL
+# or rule group) for each field it is applied to, however many statements repeat
+# it; compute_rules_wcu() does that pooling. The figures are a local calculation:
+# waf-verify-wcu.py compares them with AWS.
 
 # ByteMatch base cost by PositionalConstraint.
 _BYTEMATCH_WCU = {"EXACTLY": 2, "STARTS_WITH": 2, "ENDS_WITH": 2,
@@ -117,6 +97,26 @@ def _text_transform_wcu(field_to_match_owner):
     """10 WCU per non-NONE text transformation entry on a statement (NONE = 0)."""
     tts = field_to_match_owner.get("TextTransformations", [])
     return 10 * sum(1 for t in tts if t.get("Type") != "NONE")
+
+
+def _repeated_transform_wcu(stmts):
+    """WCU that compute_statement_wcu() counts more than once across `stmts` for
+    text transformations AWS charges once per (field, ordered chain)."""
+    seen, repeated = set(), 0
+    stack = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            cost = _text_transform_wcu(node) if "FieldToMatch" in node else 0
+            if cost:
+                key = json.dumps([node["FieldToMatch"],
+                                  [t["Type"] for t in node["TextTransformations"]]], sort_keys=True)
+                repeated += cost if key in seen else 0
+                seen.add(key)
+            stack.extend(node.values())
+    return repeated
 
 
 def _field_to_match_wcu(stmt_body):
@@ -223,23 +223,80 @@ def _label_wcu(n_labels):
 
 def compute_rule_wcu(rule, managed_wcu=None):
     """WCU of a full emitted Rule dict EVALUATED ALONE: its statement + its own
-    RuleLabels cost. Matches CheckCapacity on a single rule. NOTE: label cost is
-    pooled at the container level, so summing this over a group OVER-counts the
-    label part — use compute_rules_wcu() for a group/WebACL total (accurate)."""
-    return (compute_statement_wcu(rule.get("Statement", {}), managed_wcu)
+    RuleLabels cost. Matches CheckCapacity on a single rule. Labels and text
+    transformations are pooled per container, so summing this over a group
+    over-counts; use compute_rules_wcu() for a group or WebACL total."""
+    stmt = rule.get("Statement", {})
+    return (compute_statement_wcu(stmt, managed_wcu) - _repeated_transform_wcu([stmt])
             + _label_wcu(len(rule.get("RuleLabels", []))))
 
 
 def compute_rules_wcu(rules, managed_wcu=None):
-    """Accurate WCU of a SET of rules evaluated together in one container (rule
-    group or WebACL): sum of each rule's statement WCU PLUS the pooled label cost
-    ceil(total_labels / 5). This is what CheckCapacity returns for the container,
-    and what a rule group's declared Capacity must be (>= actual, so deploy is
-    accepted). Cheaper than summing compute_rule_wcu when labels don't divide
-    evenly across rules."""
-    stmt = sum(compute_statement_wcu(r.get("Statement", {}), managed_wcu) for r in rules)
+    """WCU of a SET of rules evaluated together in one container (rule group or
+    WebACL): the statement costs, with each text transformation chain counted once
+    per field, plus the pooled label cost ceil(total_labels / 5). A rule group's
+    declared Capacity must be at least what AWS computes for it."""
+    stmts = [r.get("Statement", {}) for r in rules]
     labels = sum(len(r.get("RuleLabels", [])) for r in rules)
-    return stmt + _label_wcu(labels)
+    return (sum(compute_statement_wcu(s, managed_wcu) for s in stmts)
+            - _repeated_transform_wcu(stmts) + _label_wcu(labels))
+
+
+def rule_group_capacity(rules, managed_wcu=None):
+    """Capacity to declare for a rule group. Observed on 2026-12-23: when the
+    label count is a multiple of 5, CheckCapacity returns 1 more for some of the
+    identical requests. A Capacity that is 1 too low fails the deployment, so
+    declare 1 more in that case; a Capacity that is too high still deploys."""
+    labels = sum(len(r.get("RuleLabels", [])) for r in rules)
+    return compute_rules_wcu(rules, managed_wcu) + (1 if labels and labels % 5 == 0 else 0)
+
+
+# ── Statement optimization ───────────────────────────────────────────────────
+# Rewrites that leave the matched requests unchanged. They run on every rule and
+# never look at the WCU total, so the output does not depend on a target.
+
+def _key(stmt):
+    return json.dumps(stmt, sort_keys=True)
+
+
+def _combine(container, stmts):
+    """AND/OR of `stmts`: nested same-type statements lifted, duplicates removed."""
+    unique = list({_key(s): s for s in flatten_statements(stmts, container)}.values())
+    return unique[0] if len(unique) == 1 else {container: {"Statements": unique}}
+
+
+def simplify_statement(stmt):
+    """Remove duplicate terms, and move a term that several OR branches share in
+    front of them: (A and B) or (A and C) becomes A and (B or C)."""
+    if "NotStatement" in stmt:
+        inner = simplify_statement(stmt["NotStatement"]["Statement"])
+        return (inner["NotStatement"]["Statement"] if "NotStatement" in inner
+                else {"NotStatement": {"Statement": inner}})
+    container = next((c for c in ("AndStatement", "OrStatement") if c in stmt), None)
+    if not container:
+        return stmt
+    stmt = _combine(container, [simplify_statement(s) for s in stmt[container]["Statements"]])
+    if "OrStatement" not in stmt:
+        return stmt
+
+    branches = [{_key(t): t for t in (b["AndStatement"]["Statements"]
+                                      if "AndStatement" in b else [b])}
+                for b in stmt["OrStatement"]["Statements"]]
+    terms = {k: t for b in branches for k, t in b.items()}
+
+    def saving(k):
+        return (sum(k in b for b in branches) - 1) * compute_statement_wcu(terms[k])
+    best = max(terms, key=saving)
+    if saving(best) <= 0:
+        return stmt
+    rests = [[t for k, t in b.items() if k != best] for b in branches if best in b]
+    others = [_combine("AndStatement", list(b.values())) for b in branches if best not in b]
+    if all(rests):
+        factored = _combine("AndStatement", [terms[best], simplify_statement(_combine(
+            "OrStatement", [_combine("AndStatement", r) for r in rests]))])
+    else:
+        factored = terms[best]  # A or (A and B) is A
+    return simplify_statement(_combine("OrStatement", [factored] + others)) if others else factored
 
 
 # ── Rule-group overflow packing ───────────────────────────────────────────────
@@ -572,7 +629,7 @@ def _make_rule_group(block_name, gi, group_rules, unique_id, resources, managed_
         rc = copy.deepcopy(r)
         rc["Priority"] = pi
         g_rules.append(rc)
-    capacity = compute_rules_wcu(group_rules, managed_wcu)
+    capacity = rule_group_capacity(group_rules, managed_wcu)
     resources[lid] = {"Type": "AWS::WAFv2::RuleGroup", "Properties": {
         "Name": rg_name, "Scope": "CLOUDFRONT", "Capacity": capacity,
         "Rules": g_rules,
@@ -635,8 +692,8 @@ def _rewrite_stmt(stmt, producers, own):
             # LabelMatch with multiple producing containers expands to an OR, and
             # if it sat directly inside an OR that would be OR-in-OR — which AWS
             # REJECTS at deploy (INVALID_NESTED_STATEMENT). Flatten same-type
-            # direct children back to siblings (same rule as _flatten_statements).
-            children = _flatten_statements(children, cont)
+            # direct children back to siblings (same rule as flatten_statements).
+            children = flatten_statements(children, cont)
             return {cont: {"Statements": children}}
     if "NotStatement" in stmt:
         return {"NotStatement": {"Statement": _rewrite_stmt(
@@ -712,8 +769,7 @@ def _finalize(header_rules, custom_slots, rate_slots, trailer_rules, managed_rul
     _rewrite_label_keys(placements, webacl_name)
     for res in resources.values():
         if res["Type"] == "AWS::WAFv2::RuleGroup":
-            res["Properties"]["Capacity"] = compute_rules_wcu(
-                res["Properties"]["Rules"], None)
+            res["Properties"]["Capacity"] = rule_group_capacity(res["Properties"]["Rules"])
 
     # Assemble final order + assign WebACL-level priorities.
     ordered = (list(header_rules) + custom_out + rate_out
@@ -764,59 +820,7 @@ def webacl_effective_wcu(resources, managed_wcu=None):
     return out
 
 
-class RefCounter:
-    """Count reference statements and track which IP set logical IDs are referenced.
-    AWS WAF hard limit: 50 reference statements per WebACL.
-    In legacy mode both WebACLs share identical rules, so global count = per-WebACL count."""
-    def __init__(self):
-        self.count = 0
-        self.referenced_ids = set()
-        self.referenced_asn_lists = set()
-
-    def add(self, logical_id=None):
-        self.count += 1
-        if logical_id:
-            self.referenced_ids.add(logical_id)
-
-    def add_asn(self, list_name):
-        self.referenced_asn_lists.add(list_name)
-
-
-# ── Condition → Statement conversion ─────────────────────────────────────────
-
-FIELD_TO_MATCH = {
-    "http.request.uri.path": {"UriPath": {}},
-    "http.request.uri": {"UriPath": {}},
-    "http.request.uri.query": {"QueryString": {}},
-    "http.host": {"SingleHeader": {"Name": "host"}},
-    "http.user_agent": {"SingleHeader": {"Name": "user-agent"}},
-    "http.referer": {"SingleHeader": {"Name": "referer"}},
-    "http.request.method": {"Method": {}},
-    "http.cookie": {"Cookies": {"MatchPattern": {"All": {}}, "MatchScope": "ALL", "OversizeHandling": "NO_MATCH"}},
-    "http.request.full_uri": {"UriPath": {}},
-    "http.request.body": {"Body": {"OversizeHandling": "NO_MATCH"}},
-}
-
-POSITIONAL_CONSTRAINT = {
-    "eq": "EXACTLY",
-    "contains": "CONTAINS",
-    "starts_with": "STARTS_WITH",
-    "ends_with": "ENDS_WITH",
-}
-
-
-def _flatten_statements(stmts, key):
-    """Flatten same-type compound statements. E.g., OR containing OR → siblings.
-    AWS WAF does not allow AND-in-AND or OR-in-OR."""
-    flat = []
-    for s in stmts:
-        if key in s:
-            # Same type nested — lift children up
-            flat.extend(s[key].get("Statements", []))
-        else:
-            flat.append(s)
-    return flat
-
+# ── Rule statements ──────────────────────────────────────────────────────────
 
 def rule_conditions(rule):
     """The condition tree to actually emit for a rule.
@@ -833,266 +837,29 @@ def rule_conditions(rule):
     return rule.get("conditions")
 
 
-def conditions_to_statement(cond, ctx):
-    """Recursively convert conditions tree to AWS WAF Statement JSON."""
-    if "op" in cond:
-        op = cond["op"]
-        if op == "and":
-            stmts = [conditions_to_statement(c, ctx) for c in cond["items"]]
-            stmts = _flatten_statements(stmts, "AndStatement")
-            return stmts[0] if len(stmts) == 1 else {"AndStatement": {"Statements": stmts}}
-        if op == "or":
-            stmts = [conditions_to_statement(c, ctx) for c in cond["items"]]
-            stmts = _flatten_statements(stmts, "OrStatement")
-            return stmts[0] if len(stmts) == 1 else {"OrStatement": {"Statements": stmts}}
-        if op == "not":
-            inner = conditions_to_statement(cond["item"], ctx)
-            # Flatten NOT(NOT(X)) → X
-            if "NotStatement" in inner:
-                return inner["NotStatement"]["Statement"]
-            return {"NotStatement": {"Statement": inner}}
-
-    # Leaf condition
-    field = cond.get("field", "")
-    operator = cond.get("operator", "")
-    value = cond.get("value")
-    transform = cond.get("transform")
-
-    text_transforms = [{"Priority": 0, "Type": "LOWERCASE" if transform == "lowercase" else "NONE"}]
-
-    # IP set reference
-    if field == "ip.src" and operator in ("in", "not_in"):
-        return _build_ip_statement(value, ctx, cond)
-
-    # Named hostname list: `http.host in $name` → OR of exact host-header matches
-    # (same semantics as an inline `http.host in {"a" "b"}`). Custom lists only;
-    # `$cf.*` managed lists were already pruned as non-convertible upstream.
-    if field == "http.host" and operator in ("in", "not_in") \
-            and isinstance(value, str) and value.startswith("$"):
-        hostnames = ctx.get("hostname_lists", {}).get(value[1:])
-        if hostnames is not None:
-            if not hostnames:
-                ctx["warnings"].append(f"Hostname list '{value}' is empty — rule matches nothing")
-                return {"ByteMatchStatement": {
-                    "SearchString": "MISSING_HOSTNAME_LIST", "PositionalConstraint": "EXACTLY",
-                    "FieldToMatch": {"SingleHeader": {"Name": "host"}},
-                    "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
-            stmt = _build_string_set_statement("http.host", hostnames,
-                                               [{"Priority": 0, "Type": "NONE"}], ctx)
-            if operator == "not_in":
-                return {"NotStatement": {"Statement": stmt}}
-            return stmt
-        ctx["warnings"].append(f"Hostname list '{value}' not found in ip_lists")
-        return {"ByteMatchStatement": {
-            "SearchString": "MISSING_HOSTNAME_LIST", "PositionalConstraint": "EXACTLY",
-            "FieldToMatch": {"SingleHeader": {"Name": "host"}},
-            "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
-
-    # Country match
-    if field == "ip.src.country":
-        if operator == "in" and isinstance(value, str) and value.startswith("{"):
-            codes = [c.strip().strip('"').upper() for c in value[1:-1].split()]
-        elif operator == "eq":
-            codes = [str(value).upper()]
-        elif operator == "ne":
-            return {"NotStatement": {"Statement": {
-                "GeoMatchStatement": {"CountryCodes": [str(value).upper()]}}}}
-        else:
-            codes = [str(value).upper()]
-        return {"GeoMatchStatement": {"CountryCodes": codes}}
-
-    # ASN match
-    if field in ("ip.geoip.asnum", "ip.src.asnum") and operator == "in":
-        return _build_asn_statement(value, ctx)
-
-    # Bare boolean field
-    if operator == "eq" and value is True:
-        # Non-convertible bare boolean — should have been caught by convertibility check
-        ctx["warnings"].append(f"Bare boolean field '{field}' in statement — may not convert correctly")
-        return {"ByteMatchStatement": {
-            "SearchString": "1", "PositionalConstraint": "EXACTLY",
-            "FieldToMatch": {"SingleHeader": {"Name": field.replace(".", "-")}},
-            "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
-
-    # Wildcard → regex
-    if operator in ("wildcard", "strict_wildcard"):
-        regex = glob_to_regex(str(value), case_insensitive=(operator == "wildcard"))
-        if len(regex) > MAX_REGEX_LEN:
-            ctx["warnings"].append(f"Regex pattern exceeds {MAX_REGEX_LEN} chars for field '{field}'")
-        ftm = FIELD_TO_MATCH.get(field, {"UriPath": {}})
-        return {"RegexMatchStatement": {
-            "RegexString": regex,
-            "FieldToMatch": ftm,
-            "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
-
-    # Regex match
-    if operator == "matches":
-        ftm = FIELD_TO_MATCH.get(field, {"UriPath": {}})
-        return {"RegexMatchStatement": {
-            "RegexString": str(value),
-            "FieldToMatch": ftm,
-            "TextTransformations": text_transforms}}
-
-    # String set → OR of ByteMatch or regex optimization
-    if operator == "in" and isinstance(value, str) and value.startswith("{"):
-        inner = value[1:-1]
-        # Extract quoted strings, or fall back to whitespace split
-        items = re.findall(r'"([^"]*)"', inner)
-        if not items:
-            items = [v.strip() for v in inner.split() if v.strip()]
-        return _build_string_set_statement(field, items, text_transforms, ctx)
-
-    # Size constraint
-    if operator in ("gt", "lt", "ge", "le") and cond.get("size_check"):
-        comp_map = {"gt": "GT", "lt": "LT", "ge": "GE", "le": "LE"}
-        ftm = FIELD_TO_MATCH.get(field, {"UriPath": {}})
-        return {"SizeConstraintStatement": {
-            "ComparisonOperator": comp_map[operator],
-            "Size": int(value),
-            "FieldToMatch": ftm,
-            "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
-
-    # Standard byte match
-    if operator in POSITIONAL_CONSTRAINT:
-        pc = POSITIONAL_CONSTRAINT[operator]
-        search = str(value)
-        if len(search) > MAX_STRING_MATCH_LEN:
-            ctx["warnings"].append(f"String match exceeds {MAX_STRING_MATCH_LEN} chars for '{field}'")
-        ftm = FIELD_TO_MATCH.get(field, {"SingleHeader": {"Name": field.split(".")[-1]}})
-        return {"ByteMatchStatement": {
-            "SearchString": search,
-            "PositionalConstraint": pc,
-            "FieldToMatch": ftm,
-            "TextTransformations": text_transforms}}
-
-    # ne → NOT + EXACTLY
-    if operator == "ne":
-        ftm = FIELD_TO_MATCH.get(field, {"SingleHeader": {"Name": field.split(".")[-1]}})
-        return {"NotStatement": {"Statement": {"ByteMatchStatement": {
-            "SearchString": str(value),
-            "PositionalConstraint": "EXACTLY",
-            "FieldToMatch": ftm,
-            "TextTransformations": text_transforms}}}}
-
-    # Fallback — unknown field/operator
-    ctx["warnings"].append(f"Unknown field/operator: {field} {operator} — generating placeholder")
-    return {"ByteMatchStatement": {
-        "SearchString": str(value) if value else "PLACEHOLDER",
-        "PositionalConstraint": "CONTAINS",
-        "FieldToMatch": {"UriPath": {}},
-        "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
+def rule_label(rule):
+    """Names are not unique on Cloudflare, so say where the rule is."""
+    kind = {"a": "IP access", "c": "Custom", "r": "Rate limiting"}[rule["id"][0]]
+    return f"{kind} rule {rule['position']} '{rule['name']}'"
 
 
-def _build_ip_statement(value, ctx, cond=None):
-    """Build IPSetReferenceStatement(s) for ip.src in ... conditions."""
-    value_str = str(value)
-
-    # Named list: $list_name
-    if value_str.startswith("$"):
-        list_name = value_str[1:]
-        ipv4_id = ctx["ip_list_map"].get(f"{list_name}-ipv4")
-        ipv6_id = ctx["ip_list_map"].get(f"{list_name}-ipv6")
-        if ipv4_id and ipv6_id:
-            ctx["refs"].add(ipv4_id)
-            ctx["refs"].add(ipv6_id)
-            return {"OrStatement": {"Statements": [
-                {"IPSetReferenceStatement": {"ARN": {"Fn::GetAtt": [ipv4_id, "Arn"]}}},
-                {"IPSetReferenceStatement": {"ARN": {"Fn::GetAtt": [ipv6_id, "Arn"]}}},
-            ]}}
-        elif ipv4_id:
-            ctx["refs"].add(ipv4_id)
-            return {"IPSetReferenceStatement": {"ARN": {"Fn::GetAtt": [ipv4_id, "Arn"]}}}
-        elif ipv6_id:
-            ctx["refs"].add(ipv6_id)
-            return {"IPSetReferenceStatement": {"ARN": {"Fn::GetAtt": [ipv6_id, "Arn"]}}}
-        # ASN list referenced as $name
-        asn_id = ctx["ip_list_map"].get(list_name)
-        if asn_id == "__asn__":
-            ctx["refs"].add_asn(list_name)
-            asns = ctx["asn_lists"].get(list_name, [])
-            return _build_asn_from_list(asns, ctx)
-        ctx["warnings"].append(f"IP list '${list_name}' not found in ip_lists")
-        return {"ByteMatchStatement": {"SearchString": "MISSING_IP_LIST", "PositionalConstraint": "EXACTLY",
-                "FieldToMatch": {"UriPath": {}}, "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
-
-    # Inline IP set: {addr1 addr2 ...}
-    # Use _ip_set_names annotation from extract_ip_sets for precise matching
-    ip_set_names = cond.get("_ip_set_names", [])
-    stmts = []
-    for name in ip_set_names:
-        lid = ctx["inline_ip_set_ids"].get(name)
-        if lid:
-            ctx["refs"].add(lid)
-            stmts.append({"IPSetReferenceStatement": {"ARN": {"Fn::GetAtt": [lid, "Arn"]}}})
-
-    if not stmts:
-        ctx["warnings"].append(f"No IP sets found for inline set in rule '{ctx['rule_name']}'")
-        return {"ByteMatchStatement": {"SearchString": "MISSING_INLINE_IP", "PositionalConstraint": "EXACTLY",
-                "FieldToMatch": {"UriPath": {}}, "TextTransformations": [{"Priority": 0, "Type": "NONE"}]}}
-    if len(stmts) == 1:
-        return stmts[0]
-    return {"OrStatement": {"Statements": stmts}}
-
-
-def _build_asn_statement(value, ctx):
-    """Build AsnMatchStatement, splitting if >100 ASNs."""
-    value_str = str(value)
-    if value_str.startswith("$"):
-        list_name = value_str[1:]
-        ctx["refs"].add_asn(list_name)
-        asns = ctx["asn_lists"].get(list_name, [])
-    elif value_str.startswith("{"):
-        asns = [int(x) for x in value_str[1:-1].split() if x.strip()]
-    else:
-        asns = [int(value_str)] if value_str.isdigit() else []
-    return _build_asn_from_list(asns, ctx)
-
-
-def _build_asn_from_list(asns, ctx):
-    if not asns:
-        ctx["warnings"].append("Empty ASN list")
-        return {"AsnMatchStatement": {"AsnList": [0]}}
-    chunks = [asns[i:i+MAX_ASN_PER_STATEMENT] for i in range(0, len(asns), MAX_ASN_PER_STATEMENT)]
-    stmts = [{"AsnMatchStatement": {"AsnList": chunk}} for chunk in chunks]
-    return stmts[0] if len(stmts) == 1 else {"OrStatement": {"Statements": stmts}}
-
-
-def _build_string_set_statement(field, items, text_transforms, ctx):
-    """Build statement for string set (in operator with string values)."""
-    ftm = FIELD_TO_MATCH.get(field, {"SingleHeader": {"Name": field.split(".")[-1]}})
-
-    if len(items) <= STRING_SET_REGEX_THRESHOLD:
-        stmts = [{"ByteMatchStatement": {
-            "SearchString": item, "PositionalConstraint": "EXACTLY",
-            "FieldToMatch": ftm, "TextTransformations": text_transforms}} for item in items]
-        return stmts[0] if len(stmts) == 1 else {"OrStatement": {"Statements": stmts}}
-
-    # Optimize: combine into regex
-    escaped = [re.escape(item) for item in items]
-    regex = "^(" + "|".join(escaped) + ")$"
-    if len(regex) <= MAX_REGEX_LEN:
-        return {"RegexMatchStatement": {"RegexString": regex, "FieldToMatch": ftm,
-                "TextTransformations": text_transforms}}
-
-    # Split into multiple regex
-    stmts = []
-    batch = []
-    current_len = 4  # ^()$
-    for e in escaped:
-        if current_len + len(e) + 1 > MAX_REGEX_LEN - 4:
-            r = "^(" + "|".join(batch) + ")$"
-            stmts.append({"RegexMatchStatement": {"RegexString": r, "FieldToMatch": ftm,
-                          "TextTransformations": text_transforms}})
-            batch = [e]
-            current_len = 4 + len(e)
-        else:
-            batch.append(e)
-            current_len += len(e) + 1
-    if batch:
-        r = "^(" + "|".join(batch) + ")$"
-        stmts.append({"RegexMatchStatement": {"RegexString": r, "FieldToMatch": ftm,
-                      "TextTransformations": text_transforms}})
-    return stmts[0] if len(stmts) == 1 else {"OrStatement": {"Statements": stmts}}
+def build_statement(cond, rule, env):
+    """The optimized statement for one rule's condition tree. The analyzers have
+    already filtered out every rule with an unsupported term, so meeting one here
+    is a bug in this converter: stop instead of emitting a guess."""
+    ctx = {**env, "rule_name": rule["name"], "notes": [], "warnings": []}
+    try:
+        stmt = simplify_statement(conditions_to_statement(cond, ctx))
+    except Unsupported as e:
+        print(f"ERROR: rule '{rule['name']}': {e} (the analyzer should have marked it "
+              f"non-convertible)", file=sys.stderr)
+        print("\n---RESULT---\nSPEC: 1\nSTATUS: FATAL\nACTION: FIX\n"
+              f"CONTEXT: unsupported term in rule '{rule['name']}' reached the generator: {e}")
+        sys.exit(2)
+    effect = {True: "matches EVERY request", False: "matches no request",
+              None: "ignores one of its conditions"}[placeholder_effect(stmt)]
+    env["warnings"] += [f"{rule_label(rule)} {effect}: {w}" for w in ctx["warnings"]]
+    return stmt
 
 
 # ── Template assembly ────────────────────────────────────────────────────────
@@ -1298,8 +1065,21 @@ def build_always_on_challenge_rule(priority):
 
 
 def sanitize_webacl_name(hostname):
-    """Convert hostname to valid AWS WAF Name: dots → underscores."""
-    return hostname.replace('.', '_')
+    """Convert hostname to valid AWS WAF Name: dots → underscores, and the `*` of
+    a wildcard DNS name, which AWS rejects, spelled out."""
+    return hostname.replace('*', 'wildcard').replace('.', '_')
+
+
+def webacl_names_for(domains):
+    """{domain: WebACL name}. Two domains can get the same name (a_b.com, a.b.com)."""
+    names = {}
+    for d in domains:
+        base = name = sanitize_webacl_name(d)
+        i = 2
+        while name in names.values():
+            name, i = f"{base}-{i}", i + 1
+        names[d] = name
+    return names
 
 
 # ── Main generation logic ────────────────────────────────────────────────────
@@ -1308,6 +1088,8 @@ def generate(ir):
     """Generate CloudFormation template from IR JSON."""
     resources = {}
     warnings = []
+    match_warnings = []  # rules that match other requests than intended
+    empty_lists = {l["name"] for l in ir.get("ip_lists", []) if l["conversion"] == "empty"}
     refs = RefCounter()
 
     # ── Build IP set resources ───────────────────────────────────────────────
@@ -1375,6 +1157,12 @@ def generate(ir):
                 if len(addrs) > MAX_IP_SET_SIZE:
                     warnings.append(f"IP set '{ipset_name}' has {len(addrs)} addresses (max {MAX_IP_SET_SIZE})")
 
+    env = {"refs": refs, "warnings": match_warnings, "empty_lists": empty_lists,
+           "ip_list_map": ip_list_map,
+           "asn_lists": asn_lists, "hostname_lists": hostname_lists,
+           "inline_ip_set_ids": inline_ip_set_ids,
+           "url_normalization": ir["url_normalization"]}
+
     # ── Build rules ──────────────────────────────────────────────────────────
 
     # Rules are built into two ordered blocks matching Cloudflare's phase order:
@@ -1408,12 +1196,7 @@ def generate(ir):
         cond = rule.get("conditions")
         if not cond:
             continue
-        ctx = {"refs": refs, "warnings": warnings,
-               "rule_name": rule["name"], "ip_list_map": ip_list_map,
-               "asn_lists": asn_lists, "hostname_lists": hostname_lists,
-               "inline_ip_set_ids": inline_ip_set_ids,
-               "current_rule_ip_sets": rule.get("ip_sets", [])}
-        stmt = conditions_to_statement(cond, ctx)
+        stmt = build_statement(cond, rule, env)
         aws_action = resolve_action(rule.get("mode", "block"), rule["name"], warnings)
         rn = unique_rule_name(rule["name"])
         custom_block.append({
@@ -1430,12 +1213,7 @@ def generate(ir):
         cond = rule_conditions(rule)
         if not cond:
             continue
-        ctx = {"refs": refs, "warnings": warnings,
-               "rule_name": rule["name"], "ip_list_map": ip_list_map,
-               "asn_lists": asn_lists, "hostname_lists": hostname_lists,
-               "inline_ip_set_ids": inline_ip_set_ids,
-               "current_rule_ip_sets": rule.get("ip_sets", [])}
-        stmt = conditions_to_statement(cond, ctx)
+        stmt = build_statement(cond, rule, env)
 
         # Scope-down: wrap in AND with NOT label_match
         if rule.get("scope_down", {}).get("skip_all_remaining_custom_rules"):
@@ -1474,11 +1252,6 @@ def generate(ir):
             continue
         cond = rule_conditions(rule)
 
-        ctx = {"refs": refs, "warnings": warnings,
-               "rule_name": rule["name"], "ip_list_map": ip_list_map,
-               "asn_lists": asn_lists, "hostname_lists": hostname_lists,
-               "inline_ip_set_ids": inline_ip_set_ids,
-               "current_rule_ip_sets": rule.get("ip_sets", [])}
 
         rate_stmt = {
             "RateBasedStatement": {
@@ -1496,7 +1269,7 @@ def generate(ir):
             scope_parts.append({"NotStatement": {"Statement": {"LabelMatchStatement": {
                 "Scope": "LABEL", "Key": "skip:http_ratelimit"}}}})
         if cond:
-            cond_stmt = conditions_to_statement(cond, ctx)
+            cond_stmt = build_statement(cond, rule, env)
             # Flatten: if cond_stmt is AndStatement and we're building an AndStatement, merge
             if scope_parts and "AndStatement" in cond_stmt:
                 scope_parts.extend(cond_stmt["AndStatement"]["Statements"])
@@ -1628,7 +1401,7 @@ def generate(ir):
 
     # max_wcu_total = the highest per-WebACL effective WCU (computed from the
     # assembled template, not tracked during rule building).
-    return template, max_wcu_total, refs, warnings, errors, blocked
+    return template, max_wcu_total, refs, warnings, errors, blocked, match_warnings
 
 
 def generate_split(split_ir):
@@ -1746,6 +1519,9 @@ def generate_split(split_ir):
     max_wcu = 0
     max_wcu_domain = ""
     seen_warnings = set()
+    match_warnings = []  # rules that match other requests than intended
+    empty_lists = {l["name"] for l in split_ir.get("ip_lists", []) if l["conversion"] == "empty"}
+    webacl_names = webacl_names_for(split_ir.get("domains", {}))
     all_referenced_ids = set()
     all_referenced_asn_lists = set()
     exceeded_domains = []
@@ -1757,6 +1533,11 @@ def generate_split(split_ir):
         # `refs` feeds unreferenced-IP-set cleanup; the authoritative WCU + ref
         # counts come from the packed resources below (webacl_effective_wcu).
         refs = RefCounter()
+        env = {"refs": refs, "warnings": match_warnings, "empty_lists": empty_lists,
+           "ip_list_map": ip_list_map,
+               "asn_lists": asn_lists, "hostname_lists": hostname_lists,
+               "inline_ip_set_ids": inline_ip_set_ids,
+               "url_normalization": split_ir["url_normalization"]}
         used_rule_names = set()
 
         def unique_rule_name(raw_name):
@@ -1784,12 +1565,7 @@ def generate_split(split_ir):
             cond = rule.get("conditions")
             if not cond:
                 continue
-            ctx = {"refs": refs, "warnings": warnings,
-                   "rule_name": rule["name"], "ip_list_map": ip_list_map,
-                   "asn_lists": asn_lists, "hostname_lists": hostname_lists,
-               "inline_ip_set_ids": inline_ip_set_ids,
-                   "current_rule_ip_sets": rule.get("ip_sets", [])}
-            stmt = conditions_to_statement(cond, ctx)
+            stmt = build_statement(cond, rule, env)
             aws_action = resolve_action(rule.get("mode", "block"), rule["name"], warnings)
             rn = unique_rule_name(rule["name"])
             custom_block.append({
@@ -1805,12 +1581,7 @@ def generate_split(split_ir):
             cond = rule_conditions(rule)
             if not cond:
                 continue
-            ctx = {"refs": refs, "warnings": warnings,
-                   "rule_name": rule["name"], "ip_list_map": ip_list_map,
-                   "asn_lists": asn_lists, "hostname_lists": hostname_lists,
-               "inline_ip_set_ids": inline_ip_set_ids,
-                   "current_rule_ip_sets": rule.get("ip_sets", [])}
-            stmt = conditions_to_statement(cond, ctx)
+            stmt = build_statement(cond, rule, env)
 
             if rule.get("scope_down", {}).get("skip_all_remaining_custom_rules"):
                 not_label = {"NotStatement": {"Statement": {"LabelMatchStatement": {
@@ -1842,11 +1613,6 @@ def generate_split(split_ir):
             if rule.get("convertibility") == "no":
                 continue
             cond = rule_conditions(rule)
-            ctx = {"refs": refs, "warnings": warnings,
-                   "rule_name": rule["name"], "ip_list_map": ip_list_map,
-                   "asn_lists": asn_lists, "hostname_lists": hostname_lists,
-               "inline_ip_set_ids": inline_ip_set_ids,
-                   "current_rule_ip_sets": rule.get("ip_sets", [])}
             rate_stmt = {"RateBasedStatement": {
                 "Limit": rule.get("aws_limit", 100),
                 # Always IP: waf-analyze-rate.py marks any rate rule whose characteristics don't
@@ -1859,7 +1625,7 @@ def generate_split(split_ir):
                 scope_parts.append({"NotStatement": {"Statement": {"LabelMatchStatement": {
                     "Scope": "LABEL", "Key": "skip:http_ratelimit"}}}})
             if cond:
-                cond_stmt = conditions_to_statement(cond, ctx)
+                cond_stmt = build_statement(cond, rule, env)
                 if scope_parts and "AndStatement" in cond_stmt:
                     scope_parts.extend(cond_stmt["AndStatement"]["Statements"])
                 else:
@@ -1884,7 +1650,7 @@ def generate_split(split_ir):
         # Pack the domain's blocks into a WebACL. Per-domain WebACLs each carry
         # the same injected header/trailer as legacy mode's website variant
         # (search-engine label + anti-DDoS challenge-on, always-on-challenge).
-        webacl_name = sanitize_webacl_name(domain)
+        webacl_name = webacl_names[domain]
         lid_unique = unique_id(f"WebACL{sanitize_logical_id(domain)}")
         header = [build_search_engine_label_rule(0),
                   build_anti_ddos_rule(0, advanced=False,
@@ -1983,7 +1749,7 @@ def generate_split(split_ir):
     }
 
     return (template, max_wcu, max_wcu_domain, warnings, errors, exceeded_domains,
-            dedup, domain_ref_counts, blocked)
+            dedup, domain_ref_counts, blocked, match_warnings)
 
 
 # ── WAFv2 API throttle mitigation ─────────────────────────────────────────────
@@ -2006,7 +1772,7 @@ def _add_throttle_chains(template):
     """
     resources = template.get("Resources", {})
 
-    for rtype in ("AWS::WAFv2::IPSet", "AWS::WAFv2::WebACL"):
+    for rtype in ("AWS::WAFv2::IPSet", "AWS::WAFv2::RuleGroup", "AWS::WAFv2::WebACL"):
         lids = [lid for lid, res in resources.items() if res["Type"] == rtype]
         # Serial chain: resource i depends on resource i-1.
         for prev, cur in zip(lids, lids[1:]):
@@ -2038,15 +1804,14 @@ def _write_templates(template, output_dir):
     with open(readable_path, "w") as f:
         json.dump(template, f, indent=2, ensure_ascii=False)
 
-    # Check if split is needed (before adding throttle chains)
-    compact_check = json.dumps(template, separators=(",", ":"), ensure_ascii=False)
-    compact_size = len(compact_check.encode("utf-8"))
+    # The size limit applies to the file as deployed, throttle chains included.
+    # A copy gets the chains: in split stacks they must not cross a stack boundary.
+    chained = copy.deepcopy(template)
+    _add_throttle_chains(chained)
+    compact = json.dumps(chained, separators=(",", ":"), ensure_ascii=False)
+    compact_size = len(compact.encode("utf-8"))
 
     if compact_size <= CFN_S3_LIMIT:
-        # Single file — add throttle chains to the whole template
-        _add_throttle_chains(template)
-        compact = json.dumps(template, separators=(",", ":"), ensure_ascii=False)
-        compact_size = len(compact.encode("utf-8"))
         out_path = os.path.join(output_dir, "waf-cloudformation.json")
         with open(out_path, "w") as f:
             f.write(compact)
@@ -2084,22 +1849,29 @@ def _write_templates(template, output_dir):
     current_batch = {}
     current_size = 200  # boilerplate overhead estimate
 
+    def referenced_groups(webacl):
+        """The rule groups a WebACL references. They must be in its own stack."""
+        lids = (r.get("Statement", {}).get("RuleGroupReferenceStatement", {})
+                .get("ARN", {}).get("Fn::GetAtt", [None])[0]
+                for r in webacl["Properties"]["Rules"])
+        return {lid: resources[lid] for lid in lids if lid}
+
     for lid, res in webacl_resources.items():
-        # Replace Fn::GetAtt with Fn::ImportValue in this WebACL
-        res_json = json.dumps(res, separators=(",", ":"))
+        # The WebACL and its rule groups, with IP set references turned into imports
+        unit = {**referenced_groups(res), lid: res}
+        unit_json = json.dumps(unit, separators=(",", ":"))
         for ip_lid, export_name in lid_to_export.items():
             old = json.dumps({"Fn::GetAtt": [ip_lid, "Arn"]}, separators=(",", ":"))
             new = json.dumps({"Fn::ImportValue": export_name}, separators=(",", ":"))
-            res_json = res_json.replace(old, new)
-        res_replaced = json.loads(res_json)
-        res_size = len(res_json.encode("utf-8"))
+            unit_json = unit_json.replace(old, new)
+        unit_size = len(unit_json.encode("utf-8"))
 
-        if current_size + res_size > SPLIT_TARGET and current_batch:
+        if current_size + unit_size > SPLIT_TARGET and current_batch:
             batches.append(current_batch)
             current_batch = {}
             current_size = 200
-        current_batch[lid] = res_replaced
-        current_size += res_size
+        current_batch.update(json.loads(unit_json))
+        current_size += unit_size
 
     if current_batch:
         batches.append(current_batch)
@@ -2109,6 +1881,8 @@ def _write_templates(template, output_dir):
     for i, batch in enumerate(batches, 1):
         outputs = {}
         for lid, res in batch.items():
+            if res["Type"] != "AWS::WAFv2::WebACL":
+                continue
             name = res["Properties"]["Name"]
             outputs[f"{lid}Arn"] = {"Description": f"{name} WebACL ARN",
                                     "Value": {"Fn::GetAtt": [lid, "Arn"]}}
@@ -2137,36 +1911,41 @@ def main():
 
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     output_dir = os.path.expanduser(args[0])
+    ir_dir = os.path.join(output_dir, "ir")
     mode = "split" if "--split" in sys.argv else "legacy"
     force_no_split = "--force-no-split" in sys.argv
 
     if mode == "split":
-        split_path = os.path.join(output_dir, "waf_ir_split.json")
+        split_path = os.path.join(ir_dir, "waf_ir_split.json")
         if not os.path.exists(split_path):
             print(f"ERROR: {split_path} not found (split mode requires waf-split-by-host.py)", file=sys.stderr)
             sys.exit(1)
         with open(split_path) as f:
             split_ir = json.load(f)
         (template, max_wcu_val, max_wcu_domain, warnings, errors, exceeded_domains,
-         dedup, domain_ref_counts, blocked) = generate_split(split_ir)
+         dedup, domain_ref_counts, blocked, match_warnings) = generate_split(split_ir)
+        match_warnings = split_ir.get("match_warnings", []) + match_warnings
         wcu_display = f"WCU={max_wcu_val} (max, {max_wcu_domain})"
     else:
-        ir_path = os.path.join(output_dir, "waf_ir.json")
+        ir_path = os.path.join(ir_dir, "waf_ir.json")
         if not os.path.exists(ir_path):
             print(f"ERROR: {ir_path} not found", file=sys.stderr)
             sys.exit(1)
         with open(ir_path) as f:
             ir = json.load(f)
-        template, max_wcu_val, refs, warnings, errors, blocked = generate(ir)
+        template, max_wcu_val, refs, warnings, errors, blocked, match_warnings = generate(ir)
         wcu_display = f"WCU={max_wcu_val}"
         exceeded_domains = []
         dedup = False
         domain_ref_counts = {}
 
+    match_warnings = list(dict.fromkeys(match_warnings))
+    warnings = match_warnings + [w for w in dict.fromkeys(warnings) if w not in match_warnings]
+
     # Count resources for metadata
     num_ip_sets = sum(1 for r in template["Resources"].values() if r["Type"] == "AWS::WAFv2::IPSet")
 
-    # Write metadata for downstream scripts (readme). Ref counts are the ACTUAL
+    # Write metadata for downstream scripts (generate-report). Ref counts are the ACTUAL
     # post-pack WebACL reference-statement totals (direct IP/regex/rule-group refs
     # that count against the 50 cap) read from the assembled template — NOT the
     # pre-pack raw count, which the packer offloads into rule groups. These are
@@ -2188,24 +1967,30 @@ def main():
                     if r["Type"] in ("AWS::WAFv2::WebACL", "AWS::WAFv2::RuleGroup")
                     for x in r["Properties"]["Rules"]
                     if "RateBasedStatement" in x.get("Statement", {}))
-    webacls_over_free = {n: w for n, w in wcu_per_webacl.items() if w > WARN_WCU}
+    webacls_over_free = {n: w for n, w in wcu_per_webacl.items() if WARN_WCU < w <= MAX_WCU}
 
     meta = {"mode": mode, "dedup": dedup, "ip_sets_total": num_ip_sets,
             "ref_counts_per_webacl": webacl_ref_counts,
             "max_ref_per_webacl": max(webacl_ref_counts.values(), default=0),
             "wcu_per_webacl": wcu_per_webacl,
-            "webacls_over_free_tier": webacls_over_free,  # WCU > 1500 → extra charges
+            "webacls_over_free_tier": webacls_over_free,  # deployable, with extra charges
             "rule_group_count": num_rule_groups,          # overflow packing used if > 0
             "total_rate_based_rules": total_rbr,          # > 10*num_webacls means the cap was escaped
-            "blocked_count": len(blocked), "blocked_items": blocked}
+            "blocked_count": len(blocked), "blocked_items": blocked,
+            "warnings": warnings, "match_warnings": match_warnings, "errors": errors}
     if mode != "legacy":
         meta["ref_counts_per_domain"] = domain_ref_counts
-    meta_path = os.path.join(output_dir, "waf_metadata.json")
+        meta["webacl_domains"] = {n: d for d, n in webacl_names_for(split_ir["domains"]).items()}
+    meta_path = os.path.join(ir_dir, "waf_metadata.json")
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
 
     # Write template(s)
     template_files = _write_templates(template, output_dir)
+    # An earlier run may have used the other layout (one file or several stacks)
+    for old in glob.glob(os.path.join(glob.escape(output_dir), "waf-cloudformation*.json")):
+        if os.path.basename(old) not in template_files["files"] + ["waf-cloudformation.readable.json"]:
+            os.remove(old)
     compact_size = template_files["compact_size"]
 
     # Update metadata with template info
@@ -2220,11 +2005,8 @@ def main():
     num_webacls = sum(1 for r in template["Resources"].values() if r["Type"] == "AWS::WAFv2::WebACL")
     num_ip_sets = sum(1 for r in template["Resources"].values() if r["Type"] == "AWS::WAFv2::IPSet")
 
-    seen = set()
     for w in warnings:
-        if w not in seen:
-            seen.add(w)
-            print(f"  WARN: {w}", file=sys.stderr)
+        print(f"  WARN: {w}", file=sys.stderr)
 
     # Fatal errors (e.g. stack too big to even write) — no deliverable, stop.
     if errors:
@@ -2267,15 +2049,14 @@ def main():
 
     print(f"OK: {num_resources} resources, {num_webacls} WebACLs, "
           f"{num_ip_sets} IP sets, {wcu_display}")
-    # WCU is computed by a calculator proven exact vs CheckCapacity, so this is a
+    # WCU is computed by a calculator proven close to CheckCapacity, so this is a
     # safety-net note, not a required step. VERIFY_WCU_CMD lets an agent/user
     # optionally reconcile rule-group Capacity against AWS before deploying.
     print(f"\n---RESULT---\nSPEC: 1\nSTATUS: OK\n{common_tail}\n"
           f"VERIFY_WCU_CMD: python3 {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'waf-verify-wcu.py')} {output_dir} --profile <aws-profile>\n"
-          f"VERIFY_WCU_NOTE: Optional pre-deploy check. Local WCU is calculator-exact; "
-          f"run this only to reconcile rule-group Capacity against AWS CheckCapacity "
-          f"(needs an AWS profile). Without a profile, deploy as-is — Capacity can "
-          f"only ever be slightly high, which still deploys.")
+          f"VERIFY_WCU_NOTE: Optional pre-deploy check. WCU figures are a local calculation; "
+          f"run this to reconcile rule-group Capacity against AWS CheckCapacity "
+          f"(needs an AWS profile). Without a profile, deploy as-is.")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,9 @@ _SCRIPTS = os.path.join(
     "converter", "scripts")
 
 
+sys.path.insert(0, _SCRIPTS)
+
+
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, os.path.join(_SCRIPTS, filename))
     mod = importlib.util.module_from_spec(spec)
@@ -36,6 +39,7 @@ def _load(name, filename):
     return mod
 
 
+_st = _load("waf_statements", "waf_statements.py")
 _wc = _load("waf_common", "waf_common.py")
 _cfn = _load("waf_generate_cfn", "waf-generate-cfn.py")
 
@@ -65,26 +69,22 @@ def _find(stmt, key):
 
 
 def _ctx(**over):
-    c = {"refs": _cfn.RefCounter(), "warnings": [], "rule_name": "t",
-         "ip_list_map": {}, "asn_lists": {}, "hostname_lists": {},
-         "inline_ip_set_ids": {}, "current_rule_ip_sets": []}
-    c.update(over)
-    return c
+    return _st.new_context("t", "rfc3986", **over)
 
 
 print("== WAF named-list handling ==")
 
 # ── 1. Managed list ($cf.*) is non-convertible ──
 check("is_managed_list_value: $cf.open_proxies → True",
-      _wc.is_managed_list_value("$cf.open_proxies") is True)
+      _wc.is_managed_list_value({"list": "cf.open_proxies"}) is True)
 check("is_managed_list_value: $block_list_1 (custom) → False",
-      _wc.is_managed_list_value("$block_list_1") is False)
+      _wc.is_managed_list_value({"list": "block_list_1"}) is False)
 
 # A leaf whose only condition is a managed list: nothing convertible remains
 # (pruned tree is None) and the list token is reported. classify_convertibility
 # returns "partial" with pruned=None here — the rate analyzer then keeps the rate
 # limit and drops the scope-down (an unconditional rate limit), which is correct.
-leaf = {"field": "ip.src", "operator": "in", "value": "$cf.open_proxies"}
+leaf = {"field": "ip.src", "operator": "in", "value": {"list": "cf.open_proxies"}}
 conv, pruned, removed = _wc.classify_convertibility(leaf)
 check("managed-list-only leaf → nothing convertible remains (pruned is None)",
       pruned is None and conv != "yes")
@@ -93,16 +93,16 @@ check("managed-list token reported in removed", "$cf.open_proxies" in removed)
 # In an AND with a convertible sibling → partial, managed branch dropped.
 and_cond = {"op": "and", "items": [
     {"field": "http.request.uri.path", "operator": "contains", "value": "/x"},
-    {"field": "ip.src", "operator": "in", "value": "$cf.open_proxies"}]}
+    {"field": "ip.src", "operator": "in", "value": {"list": "cf.open_proxies"}}]}
 conv, pruned, removed = _wc.classify_convertibility(and_cond)
 check("managed list in AND → partial", conv == "partial")
 check("pruned tree drops the managed-list branch",
-      "$cf.open_proxies" not in str(pruned) and "/x" in str(pruned))
+      "cf.open_proxies" not in str(pruned) and "/x" in str(pruned))
 
 # ── 2. Hostname list → OR of EXACTLY host-header matches ──
 ctx = _ctx(hostname_lists={"domain_name": ["www.example.com", "api.example.com"]})
 stmt = _cfn.conditions_to_statement(
-    {"field": "http.host", "operator": "in", "value": "$domain_name"}, ctx)
+    {"field": "http.host", "operator": "in", "value": {"list": "domain_name"}}, ctx)
 searchstrings = _find(stmt, "SearchString")
 check("hostname list → matches actual hostnames (not the literal $name)",
       set(searchstrings) == {"www.example.com", "api.example.com"},
@@ -117,13 +117,13 @@ check("no MISSING_HOSTNAME_LIST when the list resolves",
 # Unknown hostname list → explicit MISSING marker (a warning, not a silent literal).
 ctx2 = _ctx()
 stmt2 = _cfn.conditions_to_statement(
-    {"field": "http.host", "operator": "in", "value": "$nope"}, ctx2)
+    {"field": "http.host", "operator": "in", "value": {"list": "nope"}}, ctx2)
 check("unknown hostname list → MISSING_HOSTNAME_LIST marker + warning",
       "MISSING_HOSTNAME_LIST" in str(stmt2) and any("not found" in w for w in ctx2["warnings"]))
 
 # ── 3. Inline IP-access set resolves via _ip_set_names annotation ──
 ctx3 = _ctx(inline_ip_set_ids={"wl-ipv4": "IpsetWlIpv4"})
-inline = {"field": "ip.src", "operator": "in", "value": "{192.0.2.8/32}",
+inline = {"field": "ip.src", "operator": "in", "value": {"set": [{"ip": "192.0.2.8/32"}]},
           "_ip_set_names": ["wl-ipv4"]}
 stmt3 = _cfn.conditions_to_statement(inline, ctx3)
 check("annotated inline IP set → real IPSetReferenceStatement (not MISSING_INLINE_IP)",
@@ -133,13 +133,13 @@ check("annotated inline IP set → real IPSetReferenceStatement (not MISSING_INL
 partial_rule = {
     "name": "r", "convertibility": "partial",
     "conditions": {"op": "and", "items": [  # original (unpruned) — must NOT be used
-        {"field": "ip.src", "operator": "in", "value": "$cf.open_proxies"},
+        {"field": "ip.src", "operator": "in", "value": {"list": "cf.open_proxies"}},
         {"field": "http.request.uri.path", "operator": "contains", "value": "/x"}]},
     "convertible_conditions": {"field": "http.request.uri.path", "operator": "contains", "value": "/x"}}
 check("rule_conditions(partial) returns the pruned tree",
       _cfn.rule_conditions(partial_rule) == partial_rule["convertible_conditions"])
 yes_rule = {"name": "r", "convertibility": "yes",
-            "conditions": {"field": "ip.src", "operator": "in", "value": "{1.2.3.4/32}"}}
+            "conditions": {"field": "ip.src", "operator": "in", "value": {"set": [{"ip": "1.2.3.4/32"}]}}}
 check("rule_conditions(yes) returns conditions",
       _cfn.rule_conditions(yes_rule) == yes_rule["conditions"])
 
@@ -152,7 +152,7 @@ _parser = _load("waf_expr_parser", "waf_expr_parser.py")
 _ex = _parser.extract_ip_sets
 
 def _leaf(ips):
-    return {"field": "ip.src", "operator": "in", "value": "{" + " ".join(ips) + "}"}
+    return {"field": "ip.src", "operator": "in", "value": {"set": [{"ip": i} for i in ips]}}
 
 # rule A ("biz_callback_skip"): 3 branches → its 3rd branch would be "..._2"
 condA = {"op": "or", "items": [_leaf(["1.1.1.1"]), _leaf(["2.2.2.2"]), _leaf(["3.3.3.3"])]}
@@ -176,7 +176,7 @@ check("cross-rule logical IDs disjoint after sanitization",
 # AndStatement (and OR-in-OR), and requires >=2 statements per AND/OR — verified
 # live via CheckCapacity + the Goku control-plane source (2026-07-12). Two
 # generation paths build these containers: conditions_to_statement (guarded by
-# _flatten_statements) and _rewrite_stmt (label-key rewrite — the OR-expansion of
+# flatten_statements) and _rewrite_stmt (label-key rewrite — the OR-expansion of
 # a multi-producer label could land directly inside an OR → OR-in-OR). Fuzz both.
 import random as _random
 
@@ -218,16 +218,11 @@ def _gen_expr(d):
         return "(" + " or ".join(_gen_expr(d - 1) for _ in range(_rng.randint(2, 3))) + ")"
     return f"not ({_gen_expr(d - 1)})"
 
-_ctx = lambda: {"refs": _cfn.RefCounter(), "warnings": [], "rule_name": "t",
-                "ip_list_map": {}, "asn_lists": {}, "hostname_lists": {},
-                "inline_ip_set_ids": {}, "current_rule_ip_sets": []}
 _bad1 = set()
 for _ in range(2000):
-    try:
-        tree = _parser.parse(_gen_expr(_rng.randint(1, 6)).strip("()") or _LEAVES[0])
-        _bad1 |= _aws_invalid(_cfn.conditions_to_statement(tree, _ctx()))
-    except Exception:
-        pass
+    tree = _parser.parse(_gen_expr(_rng.randint(1, 6)))
+    stmt = _cfn.conditions_to_statement(tree, _ctx())
+    _bad1 |= _aws_invalid(stmt) | _aws_invalid(_cfn.simplify_statement(stmt))
 check("conditions_to_statement: no same-type-nesting / <2-child (2000 fuzzed trees)",
       not _bad1, str(_bad1))
 

@@ -567,7 +567,7 @@ def _full_uri_accessor(target="cff"):
     Cloudflare's full_uri is the absolute URL (scheme://host/path?query, minus
     the #fragment). CloudFront exposes host, path and query separately and does
     NOT surface the scheme in an edge function, so the scheme is assumed to be
-    https (see the note emitted into conversion_report.md). The result is
+    https (see the note in the migration report). The result is
     parenthesized so a following `.includes(...)` / `.startsWith(...)` /
     `=== ...` binds to the whole concatenation, not just the last operand.
 
@@ -1533,6 +1533,11 @@ def main():
         print(f"[JS] {hostname}: generated (vr {vr_size}B, vresp {vresp_size}B)", file=sys.stderr)
 
     if not all_vr:
+        summary, _ = load_summary_or_fatal(output_dir)
+        if summary is not None:  # name the domains in the report
+            summary["js_failed"] = [{"hostname": h, "status": s, "detail": d} for h, s, d in failed]
+            with open(os.path.join(os.path.expanduser(output_dir), "ir", "cdn_summary.json"), "w") as f:
+                json.dump(summary, f, indent=2, ensure_ascii=False)
         emit_result("FATAL", ACTION="FIX", CONTEXT="All domains failed JS generation")
 
     # ── Phase 2: Content-hash dedup ──────────────────────────────────────────
@@ -1615,7 +1620,7 @@ def main():
     shared_functions_dir = os.path.join(output_dir, "terraform", "shared", "functions")
     if os.path.isdir(shared_functions_dir):
         shutil.rmtree(shared_functions_dir)
-    manifest_path = os.path.join(output_dir, "cff_dedup_manifest.json")
+    manifest_path = os.path.join(output_dir, "ir", "cff_dedup_manifest.json")
     if os.path.exists(manifest_path):
         os.remove(manifest_path)
     for san in all_vr:
@@ -1807,9 +1812,25 @@ if __name__ == "__main__":
             print("  WARN: terraform not found on PATH — skipping the optional "
                   "shared-module validation (generation is unaffected).", file=sys.stderr)
 
-    # ── Phase 4: Write manifest + append report ──────────────────────────────
+    # ── Phase 4: Write manifest ──────────────────────────────────────────────
 
-    manifest = {"shared_functions": [
+    # Which functions, KVS and Lambda@Edge each domain uses, for the report.
+    resources = {}
+    for san in sorted(all_vr):
+        kvs = "none"
+        if san in shared_kvs_domains:
+            kvs = f"shared: {domain_to_shared_kvs.get(san, '?')}"
+        elif os.path.exists(os.path.join(output_dir, "terraform", "domains", san, "kvs.tf")):
+            kvs = "independent"
+        meta = all_irs[san].get("metadata", {})
+        resources[meta.get("hostname", san)] = {
+            **{ev: (f"shared: {c['name']}" if c.get("mode") == "shared" else c.get("mode", "none"))
+               for ev in ("viewer_request", "viewer_response")
+               for c in [domain_cff_config.get(san, {}).get(ev, {})]},
+            "kvs": kvs,
+            "lambda_edge": "origin-response" if meta.get("lambda_edge", {}).get("origin_response") else "none"}
+
+    manifest = {"resources_per_domain": resources, "shared_functions": [
         {"name": c["name"], "event_type": c["event_type"], "hash": c["hash"],
          "domains": c["domains"], "file": f"shared/functions/{c['name']}.js"}
         for c in shared_cffs if c["name"] in written_shared
@@ -1821,101 +1842,6 @@ if __name__ == "__main__":
                       for v in cfg.values() if isinstance(v, dict) and v.get("mode") == "independent")
     actual_count = len(written_shared) + indep_count
     original_count = sum(1 for san in all_vr) + sum(1 for san, js in all_vresp.items() if js)
-
-    report_path = os.path.join(output_dir, "conversion_report.md")
-    if os.path.exists(report_path):
-        with open(report_path, "a") as f:
-            # Resource architecture explanation
-            f.write(f"\n## Resource Architecture\n\n")
-            f.write("Each domain gets one CloudFront distribution. Within a distribution, the domain shares one "
-                    "viewer-request (and, if needed, one viewer-response) CloudFront Function, but the tool attaches it "
-                    "**only to the cache behaviors that actually need it** — a CloudFront behavior does not inherit function "
-                    "associations, so each is wired explicitly.\n\n")
-            f.write("A behavior gets the CFF when:\n"
-                    "- it has its own path-specific rule (e.g. a cache rule scoped to a URL pattern), or\n"
-                    "- the zone has a **zone-wide** rule (no path condition: redirects, header transforms, bulk redirects, "
-                    "a cookie/header-gated cache bypass) — those must run on every behavior to match Cloudflare's zone scope.\n\n"
-                    "A behavior created only for a TTL / cache-key setting, with no rule logic of its own and no zone-wide rule, "
-                    "is left **without** a CFF association automatically — you no longer need to prune it by hand.\n\n")
-            f.write("Lambda@Edge (origin-response), when present, is associated only with the default cache behavior.\n\n")
-            f.write("**Cost note**: Where your zone has zone-wide rules (bulk redirects, request header transforms), the CFF "
-                    "runs on every request to every behavior — including static assets — because that is what Cloudflare's "
-                    "zone-wide scope means. This faithfully replicates Cloudflare; behaviors that need no rule processing and "
-                    "aren't covered by a zone-wide rule already carry no CFF.\n\n")
-
-            # Per-domain resource mapping — grouped to avoid repetition
-            f.write("### Per-Domain Resource Mapping\n\n")
-
-            # Group domains by their resource profile
-            profiles = {}  # (vr_mode, vresp_mode, kvs_label, le_type) → [(hostname, le_name)]
-            for san in sorted(all_vr.keys()):
-                ir = all_irs[san]
-                hostname = ir["metadata"]["hostname"]
-                cfg = domain_cff_config.get(san, {})
-                vr_cfg = cfg.get("viewer_request", {})
-                vresp_cfg = cfg.get("viewer_response", {})
-
-                vr_label = f"shared: {vr_cfg['name']}" if vr_cfg.get("mode") == "shared" else f"`{cff_name(san, 'viewer_request')}` (independent)"
-                vresp_label = "—"
-                if vresp_cfg.get("mode") == "shared":
-                    vresp_label = f"shared: {vresp_cfg['name']}"
-                elif vresp_cfg.get("mode") == "independent":
-                    vresp_label = f"`{cff_name(san, 'viewer_response')}` (independent)"
-
-                kvs_label = "—"
-                if san in shared_kvs_domains:
-                    kvs_label = f"shared: {domain_to_shared_kvs.get(san, '?')}"
-                elif os.path.exists(os.path.join(output_dir, "terraform", "domains", san, "kvs.tf")):
-                    kvs_label = "independent"
-
-                # For grouping, use event type only (actual names are per-domain).
-                # Viewer events are CFF-only; the only L@E here is origin-response.
-                le_type = "—"
-                le_or = ir.get("metadata", {}).get("lambda_edge", {}).get("origin_response")
-                if le_or:
-                    le_type = "origin-response"
-
-                key = (vr_label, vresp_label, kvs_label, le_type)
-                profiles.setdefault(key, []).append(hostname)
-
-            # Write grouped output
-            for (vr_label, vresp_label, kvs_label, le_type), hostnames in sorted(profiles.items(), key=lambda x: -len(x[1])):
-                if len(hostnames) > 5:
-                    shown = ", ".join(hostnames[:3]) + f", ... (+{len(hostnames) - 3} more)"
-                else:
-                    shown = ", ".join(hostnames)
-                f.write(f"**{len(hostnames)} domain(s)**: {shown}\n\n")
-                f.write(f"| Resource | Value |\n")
-                f.write(f"|----------|-------|\n")
-                f.write(f"| CFF viewer-request | {vr_label} |\n")
-                f.write(f"| CFF viewer-response | {vresp_label} |\n")
-                f.write(f"| KVS | {kvs_label} |\n")
-                if le_type != "—":
-                    f.write(f"| Lambda@Edge | {le_type} (per-domain, named `cf-<domain>-le-oresp`) |\n\n")
-                else:
-                    f.write(f"| Lambda@Edge | {le_type} |\n\n")
-
-            f.write(f"\n### Adjusting After Deployment\n\n")
-            f.write("- **CFF association is already minimized**: the tool attaches the CFF only to behaviors that need it "
-                    "(their own rule, or a zone-wide rule). You can prune further by deleting a behavior's "
-                    "`function_associations` block in `main.tf`, but note any zone-wide bulk redirects / header transforms "
-                    "will then no longer apply to that path.\n")
-            f.write("- **Add path-specific logic to one domain only**: In the shared CFF, wrap the logic in "
-                    "`if (event.request.headers.host.value === 'your-domain') { ... }`.\n")
-            f.write("- **Move a domain from shared to independent CFF**: Create a new CFF resource in the domain's "
-                    "`functions.tf`, update `locals.viewer_request_arn` to point to it, and copy+modify the JS.\n")
-
-            # Dedup stats
-            f.write(f"\n## CloudFront Functions Deduplication\n\n")
-            f.write(f"- Original (without dedup): {original_count} CFF\n")
-            f.write(f"- After dedup: {actual_count} CFF\n")
-            f.write(f"- Shared: {len(written_shared)} functions\n")
-            f.write(f"- Independent: {indep_count} functions\n")
-            f.write(f"\n### Customizing After Migration\n\n")
-            f.write(f"- **Modify rules for all domains**: Edit shared CFF in `terraform/shared/functions/`, then `cd terraform/shared && terraform apply`.\n")
-            f.write(f"- **Add domain-specific logic**: Add a condition on `event.request.headers.host.value` in the shared CFF.\n")
-            f.write(f"- **Add a new domain**: Create a module under `terraform/domains/`, use `data \"aws_cloudfront_function\"` to reference shared CFF by name.\n")
-            f.write(f"- **Remove a domain**: `cd terraform/domains/<domain> && terraform destroy`.\n")
 
     # CFF quota check (post-dedup)
     if actual_count > 100:
@@ -1954,7 +1880,7 @@ if __name__ == "__main__":
     # silently hiding a deploy blocker. So fail LOUD instead of failing open.
     # expanduser to match the loader (which reads the same file) and the writer
     # in cdn-finalize — a `~`-prefixed output_dir must resolve to one path.
-    summary_path = os.path.join(os.path.expanduser(output_dir), "cdn_summary.json")
+    summary_path = os.path.join(os.path.expanduser(output_dir), "ir", "cdn_summary.json")
     # Shape-validate via the shared loader (dict + warnings-is-list). A non-dict
     # or malformed summary here would otherwise crash on the item assignments
     # below, OR explode a string `warnings` into chars and write it back to disk
@@ -1967,6 +1893,7 @@ if __name__ == "__main__":
                             f"Stage 5 before Stage 8. Refusing to continue — starting "
                             f"fresh would erase Stage-5 warnings (incl. any deploy-blocking "
                             f"QUOTA-REDESIGN).")
+    _summary["js_failed"] = [{"hostname": h, "status": s, "detail": d} for h, s, d in failed]
     _summary["cff_total"] = actual_count
     _summary["cff_dedup"] = f"{original_count} -> {actual_count}"
     _summary["kvs_total"] = kvs_total

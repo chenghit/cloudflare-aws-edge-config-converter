@@ -17,6 +17,9 @@
    - For CloudFront Functions: mention "transformation rules" or "CloudFront Functions"
    - For CDN analysis: mention "CDN configuration" or "CDN config"
 
+4. **Read the Report Before You Deploy**
+   - Open `migration-report.html` first and check "Partly converted rules". Those rules can match more or fewer requests than on Cloudflare. See [Limitations](./limitations.md#partly-converted-rules)
+
 ## ❌ Avoid
 
 1. **Don't Mix Projects in One Conversation**

@@ -116,13 +116,19 @@ Once a producer or consumer moves into a group, label matching gets subtle
 
 Because that OR can nest inside another OR, watch the same-type-nesting rule in §7.
 
-## 6. WCU is computed exactly, and over-limit is delivered, never silently failed
+## 6. WCU is calculated locally, and over-limit is delivered, never silently failed
 
-AWS charges by **Web ACL Capacity Unit**; >1500 costs money, >5000 is a hard
-rejection. The pipeline computes WCU from the *assembled* template (per-statement
-sum + pooled `ceil(labels/5)` + each referenced group's capacity) — matching AWS
-`CheckCapacity` exactly, so a rule group's declared `Capacity` (immutable at
-create) is right.
+AWS charges by **Web ACL Capacity Unit**, and more than 5000 is a hard rejection. The
+pipeline calculates WCU from the *assembled* template: per-statement cost, pooled
+`ceil(labels/5)`, and each referenced group's capacity. AWS charges a chain of text
+transformations once per (field, ordered chain) in a container, so the generator
+always emits transformations in one order: `URL_DECODE`, `NORMALIZE_PATH`, `LOWERCASE`.
+
+The result matches `CheckCapacity` in our comparisons, with one exception. When the
+label total is a multiple of 5, AWS itself returned 178 and 179 for the same request
+(observed 2026-12-23). A rule group's `Capacity` is immutable and must not be too low,
+so `rule_group_capacity` adds 1 in that case. No conversion decision depends on a WCU
+number. Accuracy comes first, and users can tune WCU with their AWS account team.
 
 When a WebACL genuinely can't deploy — WCU > 5000, or a single rule too complex to
 fit one rule group (e.g. >50 refs after any packing) — the pipeline still **writes
@@ -130,24 +136,35 @@ the template** and reports `STATUS: BLOCKED` with the offending WebACL/rule. It
 never silently succeeds and never hard-fails-without-output: the user inspects it,
 simplifies the source, and re-runs. `waf-verify-wcu.py` is an optional pre-deploy
 reconcile against a real account (rewrites only the integer `Capacity`, never rule
-logic) — a safety net, since the local WCU is already exact.
+logic).
 
 ## 7. Non-convertible fields and same-type nesting — fail closed, stay valid
 
-- **Non-convertible fields** (`cf.bot_management.*`, `cf.waf.score`, `ssl`, …) and
+- **Fields AWS cannot match** (`cf.bot_management.*` except `ja3_hash` and `ja4`, `cf.waf.score`, `ssl`, …) and
   **Cloudflare managed lists** (`ip.src in $cf.open_proxies` and the four other
   `$cf.*` IP intelligence lists) have no importable AWS equivalent. The offending
   branch is **pruned** and recorded in the report with its closest AWS managed rule
   group; the rest of the rule still converts (→ *partial*). A rate rule whose whole
   condition prunes away becomes an unconditional rate limit (the rate-limiting part
   of an otherwise-normal rule stays convertible); but a rate rule whose COUNTER
-  semantics AWS can't reproduce is non-convertible outright (§8). Never silently
-  drop, never leave a `MISSING_*` placeholder matching nothing.
+  semantics AWS can't reproduce is non-convertible outright (§8). Pruning changes which
+  requests a rule matches. That is accepted and documented in `docs/limitations.md`;
+  don't try to fix it. Never leave a `MISSING_*` placeholder matching nothing.
+- **Terms the converter declines or doesn't know** (`http.request.full_uri`, an
+  unknown field, operator or function) are not pruned. The **whole rule** is left out.
+  Pruning them would turn a gap in our code into a rule with the wrong range.
+- **One module decides both questions.** `waf_statements.py` maps a condition to a
+  statement. The analyzers dry-run it (`check_leaf`) to decide convertibility, and the
+  generator runs it to emit. If the generator still meets an `Unsupported` term, the run
+  is `FATAL`, because the two sides have drifted apart.
+- **Path conditions are normalized** (`URL_DECODE`, then `NORMALIZE_PATH` or
+  `NORMALIZE_PATH_WIN`) according to the zone's `URL-Normalization.txt`. AWS sees the
+  path nearly raw, so without this `/%61dmin` slips past a rule for `/admin`.
 - **AWS rejects a same-type statement as a DIRECT child** — `AndStatement` directly
   inside `AndStatement`, `OrStatement` inside `OrStatement` (an intermediate `NOT`
   or different type is fine; min 2 statements per AND/OR; real depth cap is 100, not
   Terraform's 3). Every place that builds an And/Or must flatten same-type direct
-  children (`_flatten_statements`) — both the expression translator and the
+  children (`flatten_statements`) — both the expression translator and the
   label-rewrite OR-expansion (§5), or a multi-producer label inside an OR yields
   OR-in-OR and fails at deploy.
 
@@ -184,18 +201,19 @@ decision instead of guessing; grep within the file for specifics.
 | Model decision | File / function |
 |---|---|
 | Named IP / ASN / hostname list resolution; IP-access rules → conditions | `waf-analyze-ip.py` |
-| Custom-rule expression → condition tree; convertibility + pruning | `waf-analyze-custom.py`, `waf_expr_parser.py`, `waf_common.py` (`classify_convertibility`, `is_managed_list_value`) |
+| Custom-rule expression → condition tree; convertibility + pruning | `waf-analyze-custom.py`, `waf_expr_parser.py`, `waf_common.py` (`classify_convertibility`, `is_managed_list_value`, `unsupported_terms`) |
+| Condition → AWS statement; field mapping; text transformations; declined fields | `waf_statements.py` (`leaf_to_statement`, `check_leaf`) |
 | Rate-limit window scaling; `mitigation_timeout` dropped | `waf-analyze-rate.py` (`calculate_rate_limit`) |
 | Rate counter-semantics NC gate (requests_to_origin / counting_expression / characteristics); disabled-rule skip; active-count reconcile | `waf-analyze-rate.py`, `waf-analyze-custom.py`, `waf-count-validate.py` |
 | Merge the 3 analyzer IRs | `waf-merge-ir.py` |
 | Two WebACLs (website/api), injected header/trailer rules | `waf-generate-cfn.py` (`build_one_webacl`, `build_anti_ddos_rule`, `build_always_on_challenge_rule`) |
-| skip → Count + labels; consumer `NOT(LabelMatch)` wrap | `waf-generate-cfn.py` (`conditions_to_statement`, rate/custom builders) |
+| skip → Count + labels; consumer `NOT(LabelMatch)` wrap | `waf-generate-cfn.py` (rate/custom builders) |
 | Rule-group overflow packing; role-homogeneous, minimal, source-order | `waf-generate-cfn.py` (`pack_webacl_rules`, `_pack_block`, `_rule_is_producer`) |
 | Cross-container label rewrite (bare / FQN / OR) | `waf-generate-cfn.py` (`_rewrite_label_keys`, `_label_match_node`) |
-| Same-type-nesting flatten (AWS INVALID_NESTED_STATEMENT) | `waf-generate-cfn.py` (`_flatten_statements`, `_rewrite_stmt`) |
-| Exact WCU; per-container refs count (incl. managed) | `waf-generate-cfn.py` (`compute_rules_wcu`, `_count_refs_in_stmt`) |
+| Same-type-nesting flatten (AWS INVALID_NESTED_STATEMENT) | `waf_statements.py` (`flatten_statements`), `waf-generate-cfn.py` (`_rewrite_stmt`) |
+| WCU; per-container refs count (incl. managed) | `waf-generate-cfn.py` (`compute_rules_wcu`, `_count_refs_in_stmt`) |
 | Managed rule groups + their WCU; anti-DDoS scope-down | `waf-generate-cfn.py` (`build_managed_rules`, `MANAGED_RULE_GROUP_WCU`) |
 | STATUS: BLOCKED delivery; serial DependsOn (1-TPS throttle) | `waf-generate-cfn.py` (`main`, `_add_throttle_chains`) |
 | Optional pre-deploy WCU reconcile vs CheckCapacity | `waf-verify-wcu.py` |
-| Deployment README, quota table, POST_ACTION | `waf-generate-readme.py` |
-| `--force-split` per-domain WebACLs (available, not default) | `waf-split-by-host.py` + `generate_split()` |
+| `migration-report.html` | `generate-report.py`, `report_waf.py`, `report_blocks.py` |
+| `--force-split` per-domain WebACLs (available, not default) | `waf-split-by-host.py` (`fold_for_domain`) + `generate_split()` |

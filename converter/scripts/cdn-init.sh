@@ -22,7 +22,6 @@ mkdir -p \
   "${OUTPUT_DIR}/ir/validation/chunk" \
   "${OUTPUT_DIR}/ir/validation/final" \
   "${OUTPUT_DIR}/ir/validation/js" \
-  "${OUTPUT_DIR}/shared" \
   "${OUTPUT_DIR}/terraform/shared" \
   "${OUTPUT_DIR}/terraform/domains" \
   "${MODULE_DST}"

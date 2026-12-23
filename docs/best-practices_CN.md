@@ -17,6 +17,9 @@
    - CloudFront Functions：提到 "transformation rules" 或 "CloudFront Functions"
    - CDN 分析：提到 "CDN configuration" 或 "CDN config"
 
+4. **部署前先看报告**
+   - 先打开 `migration-report.html`，看 "Partly converted rules" 这一节。这些规则命中的请求可能比 Cloudflare 多，也可能更少。见[局限性](./limitations_CN.md#部分转换的规则)
+
 ## ❌ 避免
 
 1. **不要在一个会话中混合多个项目**

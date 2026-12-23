@@ -6,12 +6,12 @@ Usage:
 
 Exit codes: 0 = OK, 1 = error.
 """
-import json, sys, os, hashlib, copy, re
+import json, sys, os, hashlib, copy, re, shutil
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdn_expr_parser import orp_header_union
-from cdn_common import (QUOTA_RAISE, QUOTA_REDESIGN, derive_cert_domain,
+from cdn_common import (QUOTA_RAISE, QUOTA_REDESIGN,
                         emit_result, pattern_contains, _bad_source_key)
 from cdn_rhp_capabilities import CSP_DEFAULT_QUOTA, CSP_MAX_LEN, validate_csp_quota
 
@@ -361,153 +361,24 @@ def _lossy_items_from_claims(all_irs):
     return out
 
 
-def generate_report(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota=None):
-    """Generate conversion_report.md content.
+def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota=None):
+    """Build cdn_summary.json: the counts, warnings and lossy items that the last stage and
+    generate-report.py show to the user.
 
     csp_quota: the EFFECTIVE account Content-Security-Policy length quota (default 1783 when
     None). The user can declare a raised quota (up to the 8192 hard ceiling) so a large CSP
     that the conversion already carries EXACT doesn't emit a spurious deploy-blocking warning.
     """
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    total_behaviors = sum(len(ir["cache_behaviors"]) for ir in all_irs)
     # Detect S3 the SAME way the scaffold decides to generate an OAC: any
     # behavior whose origin is S3 (origin['s3_origin']). Keying on the
     # domain-level origin_type=='s3' alone would miss a Cloud-Connector→S3
     # origin (set per-behavior), leaving that OAC without the bucket-policy
-    # guidance below.
+    # guidance in the report.
     has_s3 = any(
         b.get("origin", {}).get("s3_origin")
         for ir in all_irs for b in ir.get("cache_behaviors", [])
     )
 
-    lines = [
-        "# Cloudflare → CloudFront Conversion Report",
-        "",
-        f"Generated: {now}",
-        f"Domains processed: {len(all_irs)}",
-        f"Total cache behaviors: {total_behaviors}",
-        f"Total unique policies: {len(manifest)}",
-        "",
-        "---",
-        "",
-        "## Overlapping Cache Behaviors",
-        "",
-        "When two cache behaviors have overlapping path patterns (e.g., `/api/*` and `/api/v1/*`), "
-        "the more specific pattern may be unreachable because CloudFront evaluates behaviors "
-        "in order. These are flagged below.",
-        "",
-    ]
-
-    if shadow_warnings:
-        lines.append("| Domain | Path Pattern | Shadowed By | Rule Type |")
-        lines.append("|--------|-------------|-------------|-----------|")
-        for ir in all_irs:
-            for beh in ir["cache_behaviors"]:
-                if beh.get("shadowed"):
-                    for nc in beh.get("non_convertible", []):
-                        if nc.get("type") == "shadowed_rule":
-                            lines.append(
-                                f"| {ir['metadata']['hostname']} | "
-                                f"`{beh['path_pattern']}` | "
-                                f"{nc['reason'][:60]}... | shadowed |"
-                            )
-    else:
-        lines.append("No overlapping cache behaviors detected.")
-
-    lines += ["", "---", "", "## Domain Summary", ""]
-    lines.append("| Domain | Behaviors | Ops | Non-Convertible | Overlapping | Status |")
-    lines.append("|--------|-----------|-----|-----------------|-------------|--------|")
-    for ir in all_irs:
-        h = ir["metadata"]["hostname"]
-        nb = len(ir["cache_behaviors"])
-        nops = sum(len(b.get("viewer_request_ops", [])) + len(b.get("viewer_response_ops", []))
-                   for b in ir["cache_behaviors"])
-        nnc = sum(len(b.get("non_convertible", [])) for b in ir["cache_behaviors"])
-        nsh = sum(1 for b in ir["cache_behaviors"] if b.get("shadowed"))
-        lines.append(f"| {h} | {nb} | {nops} | {nnc} | {nsh} | ✅ |")
-    for sd in skipped_domains:
-        lines.append(f"| {sd.get('hostname', '?')} | — | — | — | — | ⏭ SKIPPED: {sd.get('reason', '?')[:40]} |")
-
-    lines += ["", "---", "", "## Non-Convertible Items", ""]
-    lines += [
-        "_Conversion outcomes: **EXACT** — faithful, counted as success (not listed "
-        "here). **LOSSY_WITH_WARNING** — deployed but with a known behavioral gap; see "
-        "the Warnings section. **NON_CONVERTIBLE** — not emitted; listed below._",
-        "",
-    ]
-
-    nc_rows = []
-    for ir in all_irs:
-        hostname = ir["metadata"]["hostname"]
-        for beh in ir["cache_behaviors"]:
-            for nc in beh.get("non_convertible", []):
-                if nc.get("type") == "shadowed_rule":
-                    continue
-                nc_rows.append((hostname, beh["path_pattern"], nc.get("description", ""), nc.get("reason", "")))
-
-    if nc_rows:
-        # Group: items that appear for ALL domains vs domain-specific
-        all_hostnames = set(ir["metadata"]["hostname"] for ir in all_irs)
-        # Group by (description, reason) → set of hostnames
-        from collections import defaultdict
-        nc_groups = defaultdict(set)
-        for hostname, pp, desc, reason in nc_rows:
-            nc_groups[(pp, desc, reason)].add(hostname)
-
-        global_nc = [(pp, desc, reason) for (pp, desc, reason), hosts in nc_groups.items()
-                     if hosts == all_hostnames]
-        domain_nc = [(hostname, pp, desc, reason) for hostname, pp, desc, reason in nc_rows
-                     if (pp, desc, reason) not in [(p, d, r) for p, d, r in global_nc]]
-
-        if global_nc:
-            lines.append(f"**Affects all {len(all_hostnames)} domains:**")
-            lines.append("")
-            lines.append("| Cache Behavior | Description | Reason |")
-            lines.append("|---------------|-------------|--------|")
-            for pp, desc, reason in global_nc:
-                lines.append(f"| `{pp}` | {desc} | {reason} |")
-            lines.append("")
-
-        if domain_nc:
-            lines.append("**Domain-specific:**")
-            lines.append("")
-            lines.append("| Domain | Cache Behavior | Description | Reason |")
-            lines.append("|--------|---------------|-------------|--------|")
-            for hostname, pp, desc, reason in domain_nc:
-                lines.append(f"| {hostname} | `{pp}` | {desc} | {reason} |")
-    else:
-        lines.append("No non-convertible items.")
-
-    # Lossy Converted Items (Block 3b / Option A): LOSSY_WITH_WARNING outcomes read from the LEDGER —
-    # deployed, but NOT a clean EXACT conversion. Listed here (not merely counted or reflected in
-    # COMPLETENESS) so a viewer-op LOSSY (e.g. a response header a viewer-response CFF won't apply to
-    # error responses) is VISIBLE to the user, never ledger-only.
-    lines += ["", "---", "", "## Lossy Converted Items", ""]
-    _lossy = _lossy_items_from_claims(all_irs)
-    if _lossy:
-        lines.append("_Deployed, but each carries a KNOWN behavioral gap you must accept "
-                     "(not a clean EXACT conversion). Read from the ledger._")
-        lines.append("")
-        lines.append("| Domain | Rule | Reason |")
-        lines.append("|--------|------|--------|")
-        for it in _lossy:
-            _ids = ", ".join(sorted({str(k[1]) for k in it["source_keys"]})) or "—"
-            lines.append(f"| {it['hostname']} | {_ids} | {it['reason']} |")
-    else:
-        lines.append("No lossy conversions.")
-
-    lines += ["", "---", "", "## Policy Deduplication Summary", ""]
-    shared = {pid: v for pid, v in manifest.items() if v["count"] > 1}
-    if shared:
-        lines.append("| Policy ID | Type | Cache Behaviors | Sample Domain |")
-        lines.append("|-----------|------|-----------------|---------------|")
-        for pid in sorted(shared):
-            v = shared[pid]
-            lines.append(f"| `{pid}` | {v['type']} | {v['count']} | {v['sample_hostname']} |")
-    else:
-        lines.append("No shared policies (all policies are domain-unique).")
-
-    lines += ["", "---", "", "## Warnings", ""]
     all_warnings = list(shadow_warnings)
     if skipped_domains:
         for sd in skipped_domains:
@@ -724,7 +595,6 @@ def generate_report(all_irs, manifest, shadow_warnings, skipped_domains, csp_quo
     # Quotas — it's raised via an AWS Support case, not self-service (that's what
     # the Stage-8 runtime message says). The CFF SIZE limit (10 KB) is HARD and
     # enforced there too.
-    cff_warning = None
 
     # CORS credentials + wildcard check
     for pid, entry in manifest.items():
@@ -801,418 +671,6 @@ def generate_report(all_irs, manifest, shadow_warnings, skipped_domains, csp_quo
             f"header mutations will then no longer apply to that path."
         )
 
-    if cff_warning:
-        lines.append(cff_warning)
-        lines.append("")
-
-    if all_warnings:
-        for w in all_warnings:
-            lines.append(f"- {w}")
-    else:
-        lines.append("No warnings.")
-
-    lines += [
-        "", "---", "",
-        "## Caveats",
-        "",
-        "- Response Header Transform rules converted to CFF viewer-response will NOT execute "
-        "when origin returns HTTP 400+. This differs from Cloudflare where Response Header "
-        "Transform runs on all responses. Use Lambda@Edge origin-response if needed.",
-        "- Lambda@Edge viewer-response also does NOT execute on 4xx+ origin responses. "
-        "Only Lambda@Edge origin-response runs on all origin responses.",
-        "- If your rules use more than 10 geo/device headers per cache behavior, "
-        "request a CloudFront ORP headers quota increase via AWS Support.",
-        "- **Geolocation data source differs.** Cloudflare now sources IP geolocation "
-        "from IPinfo, while CloudFront uses MaxMind. Any rule that matches on a geo field "
-        "(country, region/subdivision, city, or the derived continent / EU-membership "
-        "lookups) is converted faithfully in logic, but the *value* for a given IP may "
-        "differ between the two providers — a request judged `US-CA` by Cloudflare could "
-        "resolve differently under CloudFront, especially near country/region borders or "
-        "for ranges the two providers disagree on. After cutover, spot-check geo-sensitive "
-        "rules with representative and boundary IPs before relying on them.",
-        "- `http.request.full_uri` is reconstructed as `https://<host><path>[?<query>]`. "
-        "CloudFront edge functions do not expose the request scheme, so the scheme is "
-        "assumed to be **https**; a rule that matched on an `http://` full URI will behave "
-        "as if the request were https.",
-        "- Second-level geo subdivisions (`ip.src.subdivision_2_iso_code`) are non-convertible: "
-        "CloudFront exposes only the first-level subdivision (`CloudFront-Viewer-Country-Region`). "
-        "First-level subdivisions (`ip.src.subdivision_1_iso_code`) convert normally.",
-    ]
-
-    # WAF + Custom Header pattern guidance (if CIDR-related non_convertible items exist)
-    has_cidr_nc = any("CIDR" in reason for _, _, _, reason in nc_rows)
-    if has_cidr_nc:
-        lines += [
-            "", "---", "",
-            "## WAF + Custom Header Pattern",
-            "",
-            "Some rules reference IP lists with CIDR ranges, which CloudFront Functions "
-            "cannot match (CFF only has access to the viewer's single IP address via "
-            "`event.viewer.ip`). Use this pattern to handle CIDR-based IP matching:",
-            "",
-            "1. Create an AWS WAF IP set containing the CIDR ranges",
-            "2. Create a WAF rule with **Count** action that matches the IP set "
-            "and adds a custom header (e.g., `x-waf-ip-match: blocklist1`)",
-            "3. Associate the WAF Web ACL with the CloudFront distribution",
-            "4. In the CloudFront Function, check `request.headers['x-waf-ip-match']` "
-            "and execute the corresponding logic (redirect, block, etc.)",
-            "",
-            "WAF evaluates before CloudFront Functions, so the custom header is "
-            "available when the CFF runs. The Count action ensures the request is "
-            "not terminated by WAF — it only labels the request for CFF to act on.",
-            "",
-            "This pattern also supports IPv4/IPv6 mixed lists and CIDR notation, "
-            "which are native to AWS WAF IP sets (up to 10,000 entries per set).",
-        ]
-
-    # Deployment steps
-    domains_with_kvs = [ir["metadata"]["hostname"] for ir in all_irs
-                        if any(ir["metadata"].get("kvs_requirements", {}).values())]
-    domain_list = [ir["metadata"] for ir in all_irs]
-
-    # Group hosts by the cert coverage each needs (same-level SAN). One zone can
-    # need several certs when subdomains sit at different depths — www.apex needs
-    # *.apex, app.eu.apex needs *.eu.apex. This drives the ACM prerequisite list
-    # below so the user sees the REAL per-depth coverage to provision, not a
-    # single (and, for deep subdomains, wrong) "*.apex covers everything" claim.
-    cert_group_hosts = {}
-    for m in domain_list:
-        cd = m.get("cert_domain") or derive_cert_domain(m["hostname"], m.get("apex_domain", ""))
-        cert_group_hosts.setdefault(cd, []).append(m["hostname"])
-    cert_lines = []
-    for cd in sorted(cert_group_hosts):
-        hosts = sorted(cert_group_hosts[cd])
-        shown = ", ".join(hosts[:4]) + (f", +{len(hosts) - 4} more" if len(hosts) > 4 else "")
-        cert_lines.append(f"- **`{cd}`** — covers {len(hosts)} host(s): {shown}")
-
-    lines += [
-        "", "---", "",
-        "## Deployment Steps",
-        "",
-        "### 1. Set AWS credentials",
-        "",
-        "You need an AWS IAM user or role with permissions for CloudFront, Lambda, IAM, "
-        "ACM, and CloudFront KeyValueStore. Configure credentials using one of:",
-        "",
-        "```bash",
-        "# Option A: Named profile (recommended)",
-        "export AWS_PROFILE=<your-profile-name>",
-        "",
-        "# Option B: Environment variables",
-        "export AWS_ACCESS_KEY_ID=<your-access-key>",
-        "export AWS_SECRET_ACCESS_KEY=<your-secret-key>",
-        "export AWS_DEFAULT_REGION=us-east-1",
-        "```",
-        "",
-        "Verify credentials work: `aws sts get-caller-identity`",
-        "",
-        "### 2. Prerequisite — ACM certificates (REQUIRED before any apply)",
-        "",
-        "Each distribution reads its certificate ARN from a `cert_arn_<san>` Terraform "
-        "variable. The certificate MUST already exist and be **ISSUED** in us-east-1 "
-        "before `terraform apply`, or `terraform plan` fails with a message naming the "
-        "exact coverage that host needs.",
-        "",
-        "- **Region: us-east-1 (N. Virginia)** — CloudFront only accepts certs from there, "
-        "regardless of where your origins live.",
-        "- **Coverage is per-depth.** A certificate covers a host only if one of its SANs "
-        "is an exact match or a **same-level** wildcard. `*.example.com` covers "
-        "`www.example.com` but NOT the apex `example.com` and NOT a deeper "
-        "`app.eu.example.com` — that host needs `*.eu.example.com`. One certificate may "
-        "carry several SANs to cover multiple rows below.",
-        "- The cert must be validated (DNS or email) to reach status ISSUED.",
-        "",
-        "**Coverage this deployment needs** (one SAN per row; a single multi-SAN cert can "
-        "satisfy several):",
-        "",
-        *cert_lines,
-        "",
-        "**Fill the ARNs automatically** — from `cloudflare-to-aws-cdn/terraform/`, run the "
-        "generated resolver (needs `boto3` + credentials with `acm:ListCertificates` and "
-        "`acm:DescribeCertificate`):",
-        "```bash",
-        "cd cloudflare-to-aws-cdn/terraform",
-        "./resolve-certs.py   # matches each host to an ISSUED cert by real SAN coverage",
-        "```",
-        "It writes `domains/<san>/certs.auto.tfvars.json` (a tool-owned file Terraform "
-        "auto-loads) for every covered host. A value already there is reused ONLY if it's "
-        "still a valid pick (still ISSUED and still covering the host); a stale ARN (cert "
-        "expired/deleted, or SAN no longer covers) is deleted and re-resolved — never left "
-        "to silently plan against. If a host has no covering cert it removes any stale file "
-        "and STOPS, listing exactly what to provision. To override a pick, don't edit that "
-        "JSON (a re-run may rewrite it) — pass a higher-precedence input from the domain's "
-        "dir: `terraform apply -var 'cert_arn_<san>=arn:...'`.",
-        "",
-        "Check what you have:",
-        "```bash",
-        "aws acm list-certificates --region us-east-1 \\",
-        "  --query \"CertificateSummaryList[].{Domain:DomainName,Status:Status}\" --output table",
-        "```",
-        "",
-        "### 3. One-time — enable the Terraform provider plugin cache",
-        "",
-        "Each domain is a separate Terraform root. WITHOUT a shared plugin cache, every "
-        "`terraform init` re-downloads the ~800 MB AWS provider — for dozens of domains "
-        "that is hours of wasted download and disk. Enable the cache with the "
-        "`TF_PLUGIN_CACHE_DIR` environment variable (the shell expands the path before "
-        "Terraform sees it):",
-        "```bash",
-        'export TF_PLUGIN_CACHE_DIR="$HOME/.terraform.d/plugin-cache"',
-        'mkdir -p "$TF_PLUGIN_CACHE_DIR"   # Terraform will NOT create it; it must exist',
-        "```",
-        "Keep that `export` in the same shell for all the `terraform` commands below (add "
-        "it to `~/.bashrc` / `~/.zshrc` to persist).",
-        "",
-        "**Do NOT** put `plugin_cache_dir = \"$HOME/…\"` in `~/.terraformrc` instead: "
-        "Terraform only env-expands that value when `HOME` happens to be set in its "
-        "process, and on a shell/CI where it isn't, it silently creates a literal `$HOME` "
-        "directory and the cache quietly does nothing. If you prefer the config-file form, "
-        "write a fully-resolved absolute path (e.g. `plugin_cache_dir = \"/home/you/"
-        ".terraform.d/plugin-cache\"`), not `$HOME` or `~`.",
-        "",
-        "### 4. Deploy shared policies",
-        "",
-        "Shared policies (cache / origin-request / response-headers, incl. the shared "
-        "custom ORP) MUST be applied FIRST — each domain looks them up by name via a data "
-        "source, so they must exist before any domain applies.",
-        "```bash",
-        "cd cloudflare-to-aws-cdn/terraform/shared",
-        "terraform init && terraform apply",
-        "```",
-        "",
-        "### 5. Deploy each domain",
-        "",
-        "**Before applying any domain, fill the cert ARNs** (step 2): `cd "
-        "cloudflare-to-aws-cdn/terraform && ./resolve-certs.py`. Each domain's "
-        "`cert_arn_<san>` variable must be a valid us-east-1 ACM ARN or `terraform plan` "
-        "fails its validation. The resolver writes each domain's "
-        "`domains/<san>/certs.auto.tfvars.json` (Terraform auto-loads it); to override "
-        "one, run that domain's apply with `-var 'cert_arn_<san>=arn:...'`.",
-        "",
-        "With the plugin cache enabled (step 3), plain `terraform init` reuses the cached "
-        "provider. Do NOT use `-upgrade` in the per-domain loop — it forces a network "
-        "re-check of the registry on every domain and is the usual cause of init hangs on "
-        "a slow connection. The committed `.terraform.lock.hcl` already pins the version.",
-        "",
-        "To deploy **all** domains:",
-        "```bash",
-        "for d in cloudflare-to-aws-cdn/terraform/domains/*/; do",
-        '  echo "Deploying $(basename $d)..."',
-        "  (cd \"$d\" && terraform init && terraform apply -auto-approve)",
-        "done",
-        "```",
-        "",
-        "To deploy **specific** domains only (e.g., when CFF quota limits apply):",
-        "```bash",
-        "for d in cdn_example_com api_example_com; do",
-        '  echo "Deploying $d..."',
-        "  (cd \"cloudflare-to-aws-cdn/terraform/domains/$d\" && terraform init && terraform apply -auto-approve)",
-        "done",
-        "```",
-        "",
-    ]
-
-    if domains_with_kvs:
-        step_kvs = 6
-        lines += [
-            f"### {step_kvs}. Seed KVS data",
-            "",
-            "**Requires `boto3` with the CRT extra**: `pip install 'boto3[crt]'` "
-            "(quote it — the brackets are shell globs otherwise). The CloudFront "
-            "KeyValueStore data-plane API requires SigV4a signing, which needs the "
-            "`botocore[crt]` (AWS Common Runtime) dependency the CRT extra pulls in. "
-            "Plain `pip install boto3` will fail seeding with a signing/credential error.",
-            "",
-            "Run `seed-kvs.py` for each domain **after its `terraform apply` succeeds**. "
-            "The script reads the KVS ARN from `terraform output` — it will fail if "
-            "`terraform apply` has not completed.",
-            "",
-            "```bash",
-            "for d in cloudflare-to-aws-cdn/terraform/domains/*/; do",
-            '  [ -f "$d/seed-kvs.py" ] && (cd "$d" && python3 seed-kvs.py)',
-            "done",
-            "```",
-            "",
-        ]
-
-    step_n = 7 if domains_with_kvs else 6
-    lines += [
-        f"### {step_n}. Validate deployment",
-        "",
-        "Each domain has a `test-cdn-rules.py` script for post-deployment validation.",
-        "Run it against the CloudFront distribution domain name:",
-        "",
-        "```bash",
-        "for d in cloudflare-to-aws-cdn/terraform/domains/*/; do",
-        '  DIST=$(cd "$d" && terraform output -raw distribution_domain_name 2>/dev/null)',
-        '  [ -n "$DIST" ] && (cd "$d" && python3 test-cdn-rules.py "$DIST")',
-        "done",
-        "```",
-        "",
-        "The script tests redirects, error pages, bulk redirects, and response headers "
-        "using curl. Items requiring manual testing (IP-based rules, geo conditions, "
-        "origin overrides) are listed as SKIP with instructions.",
-        "",
-    ]
-
-    step_n += 1
-    lines += [
-        f"### {step_n}. DNS cutover (you do this, at your own pace)",
-        "",
-        f"The tool does NOT touch DNS. When you're ready, point each of the "
-        f"{len(domain_list)} domains at its CloudFront distribution domain name "
-        "(a CNAME, or an ALIAS/ANAME at the apex). Do this on your own schedule — "
-        "there's no rush, and you'll likely want to run your own canary / staged "
-        "rollout first. Nothing above requires DNS to be switched.",
-        "",
-        "Get each distribution's domain name:",
-        "```bash",
-        "for d in cloudflare-to-aws-cdn/terraform/domains/*/; do",
-        '  echo "$(basename $d): $(cd "$d" && terraform output -raw distribution_domain_name 2>/dev/null)"',
-        "done",
-        "```",
-        "",
-        "**Test before you cut over** — no DNS change needed. Hit the distribution "
-        "domain directly and spoof the Host header, which is exactly what the "
-        "generated `test-cdn-rules.py` does:",
-        "```bash",
-        "curl -sI -H 'Host: www.example.com' https://<distribution-domain>/some/path",
-        "```",
-        "This exercises the real behaviors, functions, and origins on CloudFront "
-        "while your live traffic still flows through Cloudflare, so you can validate "
-        "and canary safely, then switch DNS when you're satisfied.",
-        "",
-    ]
-
-    if has_s3:
-        lines += [
-            "", "---", "",
-            "## Post-Deployment: S3 Bucket Policy",
-            "",
-            "After deploying CloudFront distributions, update each S3 bucket policy to "
-            "allow access via Origin Access Control (OAC). Replace placeholders with "
-            "actual values from `terraform output`.",
-            "",
-            "```json",
-            '{',
-            '  "Version": "2012-10-17",',
-            '  "Statement": [{',
-            '    "Sid": "AllowCloudFrontOAC",',
-            '    "Effect": "Allow",',
-            '    "Principal": {"Service": "cloudfront.amazonaws.com"},',
-            '    "Action": "s3:GetObject",',
-            '    "Resource": "<BUCKET_ARN>/*",',
-            '    "Condition": {',
-            '      "StringEquals": {',
-            '        "AWS:SourceArn": "<DISTRIBUTION_ARN>"',
-            '      }',
-            '    }',
-            '  }]',
-            '}',
-            "```",
-        ]
-
-    lines += [
-        "", "---", "",
-        "## Troubleshooting",
-        "",
-        "### `terraform init` fails with provider checksum mismatch",
-        "",
-        "```",
-        "Error: the cached package for registry.terraform.io/hashicorp/aws does not match any of the checksums recorded in the dependency lock file",
-        "```",
-        "",
-        "Fix (once): `terraform init -upgrade` in that one domain to re-record the lock, "
-        "then go back to plain `terraform init` for the rest. Do NOT put `-upgrade` in the "
-        "deploy loop — with the plugin cache enabled (deploy step 3) it forces a registry "
-        "re-check on every domain and is the usual cause of init hangs.",
-        "",
-        "### `terraform init` hangs for minutes on each domain",
-        "",
-        "Almost always `-upgrade` in the loop (a network registry re-check per domain) "
-        "and/or a missing plugin cache re-downloading the ~800 MB provider each time. "
-        "Fix: enable the plugin cache (deploy step 3) and drop `-upgrade` from the loop.",
-        "",
-        "### `seed-kvs.py` fails with a signing / NoCredentialProviders / SigV4a error",
-        "",
-        "The CloudFront KeyValueStore data API needs SigV4a signing (AWS Common Runtime). "
-        "Fix: `pip install 'boto3[crt]'` (quote it). Plain `boto3` lacks the CRT signer.",
-        "",
-        "### `seed-kvs.py` fails with `KVS ARN must be a valid ARN`",
-        "",
-        "This means `terraform apply` did not complete successfully for this domain. "
-        "The KVS resource was not created, so `terraform output` returns an empty ARN. "
-        "Fix: re-run `terraform apply` for the domain, then re-run `seed-kvs.py`.",
-        "",
-        "### `terraform apply` fails with `ResourceNotFoundException` for Lambda@Edge",
-        "",
-        "Lambda@Edge functions replicate globally and take time to delete. If you're "
-        "re-deploying after a `terraform destroy`, wait 15–30 minutes for replicas to "
-        "be cleaned up, then retry.",
-        "",
-    ]
-
-    # Cloudflare default caching note
-    lines += [
-        "---", "",
-        "## Cloudflare Default Caching Behavior (Not Migrated)",
-        "",
-        "Cloudflare automatically caches responses for the following ~70 file extensions "
-        "with a default TTL of 2 hours. This behavior applies to **all** proxied domains "
-        "and is NOT part of Cache Rules — it is a platform default.",
-        "",
-        "**This default caching behavior is not automatically migrated to CloudFront.** "
-        "CloudFront does not have an equivalent built-in feature. If your domains rely on "
-        "this behavior, you need to add a Lambda@Edge origin-response function to replicate it.",
-        "",
-        "### Cached file extensions",
-        "",
-        "```",
-        "7z, avif, bmp, bz2, css, csv, doc, docx, eot, eps, gif, gz, ico, jar, jpeg, jpg,",
-        "js, json, mid, midi, mp3, mp4, ogg, otf, pdf, pict, pls, png, ppt, pptx, ps,",
-        "rar, svg, svgz, swf, tar, tif, tiff, ttf, webm, webp, woff, woff2, xls, xlsx,",
-        "xml, zip, zst, class, dmg, ejs, exe, flv, gzip, m4v, mov, ogv, pps, ppsx, tgz,",
-        "wmv, avi, bin, cab, dat, iso, msi, pkg, qt, rss, tsv, wav",
-        "```",
-        "",
-        "### Example Lambda@Edge origin-response function",
-        "",
-        "Associate this function with the `origin-response` event on distributions that "
-        "need Cloudflare-equivalent default caching.",
-        "",
-        "```javascript",
-        "'use strict';",
-        "",
-        "const CACHED_EXTENSIONS = new Set([",
-        "  '7z','avif','bmp','bz2','css','csv','doc','docx','eot','eps','gif','gz','ico',",
-        "  'jar','jpeg','jpg','js','json','mid','midi','mp3','mp4','ogg','otf','pdf',",
-        "  'pict','pls','png','ppt','pptx','ps','rar','svg','svgz','swf','tar','tif',",
-        "  'tiff','ttf','webm','webp','woff','woff2','xls','xlsx','xml','zip','zst',",
-        "  'class','dmg','ejs','exe','flv','gzip','m4v','mov','ogv','pps','ppsx','tgz',",
-        "  'wmv','avi','bin','cab','dat','iso','msi','pkg','qt','rss','tsv','wav',",
-        "]);",
-        "",
-        "exports.handler = (event, context, callback) => {",
-        "  const response = event.Records[0].cf.response;",
-        "  const request = event.Records[0].cf.request;",
-        "  const uri = request.uri;",
-        "  const ext = uri.includes('.') ? uri.split('.').pop().toLowerCase() : '';",
-        "",
-        "  // Only add cache header if origin didn't set one and extension matches",
-        "  const cc = response.headers['cache-control'];",
-        "  if (!cc && CACHED_EXTENSIONS.has(ext)) {",
-        "    response.headers['cache-control'] = [{",
-        "      key: 'Cache-Control',",
-        "      value: 'public, max-age=7200'  // 2 hours, matching Cloudflare default",
-        "    }];",
-        "  }",
-        "",
-        "  callback(null, response);",
-        "};",
-        "```",
-        "",
-    ]
-
     # Summary facts for the pipeline's final ---RESULT--- (the last step,
     # cdn-validate-js, reads cdn_summary.json and surfaces these to the user, so
     # deploy concerns aren't buried in the report / diluted by later steps).
@@ -1241,8 +699,9 @@ def generate_report(all_irs, manifest, shadow_warnings, skipped_domains, csp_quo
         "warnings": all_warnings,               # quota + shadow + limit + lossy warnings
         "s3_oac_bucket_policy_required": has_s3,  # every S3 origin needs a manual bucket policy
         "skipped_domains": [sd.get("hostname", "?") for sd in skipped_domains],
+        "skipped_details": skipped_domains,
     }
-    return "\n".join(lines) + "\n", summary
+    return summary
 
 
 _USAGE = ("Usage: cdn-finalize.py <output_dir> [skipped_domains_json] "
@@ -1271,7 +730,7 @@ def main():
             _arg_error("--csp-quota given more than once")
         try:
             # SHARED validator (finding 3): reject zero/negative/over-8192, never clamp — so
-            # the CLI and generate_report() agree and the report can't misstate the quota.
+            # the CLI and build_summary() agree and the report can't misstate the quota.
             csp_quota = validate_csp_quota(argv[i + 1])
         except ValueError as e:
             _arg_error(f"--csp-quota: {e}")
@@ -1297,9 +756,8 @@ def main():
     acc_dir = os.path.join(output_dir, "ir", "accumulator")
     val_dir = os.path.join(output_dir, "ir", "validation", "chunk")
     final_dir = os.path.join(output_dir, "ir", "final")
-    shared_dir = os.path.join(output_dir, "shared")
-    os.makedirs(final_dir, exist_ok=True)
-    os.makedirs(shared_dir, exist_ok=True)
+    shutil.rmtree(final_dir, ignore_errors=True)  # a domain of an earlier run may have failed now
+    os.makedirs(final_dir)
 
     # Step 1: Verify all accumulators have V1 PASS
     json_files = sorted(f for f in os.listdir(acc_dir) if f.endswith(".json") and not f.endswith(".error.json"))
@@ -1348,30 +806,26 @@ def main():
         "total_policies": len(manifest),
         "policies": dict(sorted(manifest.items())),
     }
-    manifest_path = os.path.join(shared_dir, "dedup_manifest.json")
+    manifest_path = os.path.join(output_dir, "ir", "dedup_manifest.json")
     with open(manifest_path, "w") as f:
         json.dump(manifest_out, f, indent=2, ensure_ascii=False)
     print(f"OK: dedup_manifest.json → {len(manifest)} unique policies")
 
     # L2 finalize consistency gate (Block 3b): halt LOUD on a ledger/report integrity breach — a
-    # converter bug, not a config problem. FATAL (exit 2) here, BEFORE the report is written, so a
-    # corrupt ledger never ships a misleading conversion_report / cdn_summary.
+    # converter bug, not a config problem. FATAL (exit 2) here, BEFORE the summary is written, so a
+    # corrupt ledger never ships a misleading cdn_summary.
     _gate_breach = finalize_ledger_gate(all_irs)
     if _gate_breach:
         emit_result("FATAL", exit_after=True, ACTION="FIX",
                     CONTEXT=f"L2 ledger/report consistency breach — {_gate_breach}. This is a converter "
-                            "bug (not a config problem); the run is halted before the report is written.")
+                            "bug (not a config problem); the run is halted before the summary is written.")
 
-    # Step 7: Write conversion report + machine-readable deploy summary
-    report, summary = generate_report(all_irs, manifest, all_shadow_warnings, skipped_domains,
-                                       csp_quota=csp_quota)
-    report_path = os.path.join(output_dir, "conversion_report.md")
-    with open(report_path, "w") as f:
-        f.write(report)
-    print(f"OK: conversion_report.md written")
+    # Step 7: Write machine-readable deploy summary
+    summary = build_summary(all_irs, manifest, all_shadow_warnings, skipped_domains,
+                            csp_quota=csp_quota)
     # cdn-generate-js (Stage 8) augments this with post-dedup CFF/KVS counts;
     # cdn-validate-js (last step) reads it for the final summary ---RESULT---.
-    summary_path = os.path.join(output_dir, "cdn_summary.json")
+    summary_path = os.path.join(output_dir, "ir", "cdn_summary.json")
     with open(summary_path, "w") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
     print(f"OK: cdn_summary.json written")

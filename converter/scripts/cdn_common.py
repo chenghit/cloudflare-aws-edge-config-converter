@@ -309,6 +309,14 @@ def emit_result(status, *, exit_after=True, exit_code=None, **fields):
         sys.exit(code)
 
 
+def clear_summary(output_dir):
+    """Delete cdn_summary.json at the start of a run, so a run that stops early
+    is not reported with the previous run's results."""
+    path = os.path.join(os.path.expanduser(output_dir), "ir", "cdn_summary.json")
+    if os.path.exists(path):
+        os.remove(path)
+
+
 def load_summary_or_fatal(output_dir):
     """Load cdn_summary.json, returning (summary_dict, None) on success or
     (None, context_str) on any problem so the caller can emit its own
@@ -327,7 +335,7 @@ def load_summary_or_fatal(output_dir):
     Guarding shape here, once, is why neither stage can fail-open on a malformed
     summary and hide a deploy blocker. expanduser matches the writer
     (cdn-finalize), so a `~`-prefixed output_dir doesn't misfire a FATAL."""
-    path = os.path.join(os.path.expanduser(output_dir), "cdn_summary.json")
+    path = os.path.join(os.path.expanduser(output_dir), "ir", "cdn_summary.json")
     try:
         with open(path) as f:
             summary = json.load(f)

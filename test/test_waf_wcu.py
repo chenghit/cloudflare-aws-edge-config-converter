@@ -108,6 +108,25 @@ check("6 labels: +2 (matches CheckCapacity 3)", _cfn.compute_rule_wcu(_rule_with
 check("10 labels: +2 (matches CheckCapacity 3)", _cfn.compute_rule_wcu(_rule_with_labels(10)), 3)
 check("11 labels: +3 (matches CheckCapacity 4)", _cfn.compute_rule_wcu(_rule_with_labels(11)), 4)
 
+# ── text transformation pooling: once per (field, ordered chain) per container ──
+def _tt(*types):
+    return [{"Priority": i, "Type": t} for i, t in enumerate(types)]
+def _rule(*stmts):
+    return {"Statement": {"OrStatement": {"Statements": list(stmts)}}}
+LOW, UD, UDL = _tt("LOWERCASE"), _tt("URL_DECODE"), _tt("URL_DECODE", "LOWERCASE")
+HOST = {"SingleHeader": {"Name": "host"}}
+check("same field + chain in one rule: one transform charge",
+      _cfn.compute_rule_wcu(_rule(_bm("EXACTLY", HOST, LOW), _bm("EXACTLY", HOST, LOW))), 14)
+check("same field + chain across rules: one transform charge",
+      _cfn.compute_rules_wcu([_rule(_bm("EXACTLY", HOST, LOW)), _rule(_bm("CONTAINS", HOST, LOW))]), 22)
+check("different fields do not share",
+      _cfn.compute_rules_wcu([_rule(_bm("EXACTLY", HOST, LOW), _bm("EXACTLY", None, LOW))]), 24)
+check("a chain does not share with its prefix",
+      _cfn.compute_rules_wcu([_rule(_bm("EXACTLY", None, UD), _bm("EXACTLY", None, UDL))]), 34)
+
+check("rule group Capacity: +1 when the label count is a multiple of 5",
+      [_cfn.rule_group_capacity([_rule_with_labels(n)]) for n in (0, 4, 5, 6, 10)], [1, 2, 3, 3, 4])
+
 # ── the mixed ruleset that real CheckCapacity returned 727 for (2026-07-12) ──
 mixed = [
     {"Statement": {"AndStatement": {"Statements": [

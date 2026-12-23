@@ -1,8 +1,5 @@
 # Cloudflare 到 AWS 边缘服务迁移工具 | [English](./README.md)
 
-> [!NOTE]
-> **本项目已归档，不再维护。** 代码保留原样。Cloudflare、CloudFront 和 AWS WAF 一直在更新，生成的配置部署前请先自己检查。手动迁移的话，可以参考 [`waf-design.md`](converter/references/waf-design.md) 和 [`cdn-design.md`](converter/references/cdn-design.md)，里面记录了 Cloudflare 规则怎么对应到 AWS。
-
 **通过 AI 对话，自动将 Cloudflare 配置转换为 AWS 边缘服务配置**
 
 本工具读取 Cloudflare 配置备份（由 `backup/` 目录里自带的备份脚本生成），生成可直接部署的 AWS WAF（CloudFormation）和 CloudFront（Terraform）配置——包括缓存策略、CloudFront Functions、Lambda@Edge 和 KVS 数据。
@@ -39,7 +36,7 @@ git clone https://github.com/chenghit/cloudflare-aws-edge-config-converter.git
 将 /path/to/cloudflare-backup 中的全部 Cloudflare 配置转换到 AWS
 ```
 
-转换完成后，每条 pipeline 都会生成一份报告——CDN 是 `conversion_report.md`，WAF 是 `README_aws-waf-deployment.md`——里面写清了所有部署步骤、配额关切和需要手动处理的事项。你可以接着让 agent 帮你部署，例如：
+转换完成后，打开输出目录里的 `migration-report.html`。WAF 和 CDN 的结果都在这一页：转换了什么、哪些要你处理、怎么一步步部署。接着可以让 agent 帮你部署，例如：
 
 ```
 读取转换报告，帮我部署到 AWS。
@@ -77,7 +74,7 @@ agent 会按报告里的部署步骤操作（Terraform apply / CloudFormation）
 | 自定义错误规则 | CloudFront 自定义错误响应 | CDN |
 | Cloud Connector 规则 | 独立缓存行为 + 独立源站 | CDN |
 
-并非所有 Cloudflare 功能都有 CloudFront 等价物。无法转换的项目会记录在 `conversion_report.md` 中供人工审查——不会被静默丢弃。完整列表见 [限制与注意事项](./docs/limitations.md)。
+并非所有 Cloudflare 功能都有 CloudFront 等价物。没有转换的内容都列在 `migration-report.html` 里。WAF 规则如果用了 AWS 无法匹配的字段，转换时会去掉那个条件，命中的请求可能变多，也可能变少。部署前请先读[部分转换的规则](./docs/limitations_CN.md#部分转换的规则)，完整列表见[限制与注意事项](./docs/limitations_CN.md)。
 
 ## 工作原理
 
@@ -85,11 +82,11 @@ agent 会按报告里的部署步骤操作（Terraform apply / CloudFormation）
 
 **WAF 流程**（全 Python，零 LLM）：分析 IP 列表 → 分析自定义规则 → 分析速率限制 → 合并 → 校验 → 生成 CloudFormation（**rule-group overflow packer 让每个 WebACL 保持在 AWS 硬限制内**）
 
-WAF pipeline 默认生成 2 个 WebACL（website + api）。一个 rule-group overflow packer 把超出的速率规则和 IP set 引用移入被引用的 rule group，从而让每个 WebACL 保持在 AWS 的硬性上限内——每 WebACL 最多 10 条速率规则、50 条引用语句（rule group 内的规则不占用这两个上限，整个 rule group 只算 WebACL 的 1 条引用）。因此引用超过 50 不再强制 per-domain 拆分。`--force-split`（每个代理域名一个 WebACL，剥离 host 条件）仍可按需使用，它同样走这个 packer。每个 WebACL 包含搜索引擎标签规则（Googlebot/Bingbot/YandexBot）、Anti-DDoS（排除搜索引擎）和 always-on challenge 规则（Count 模式——用户确认后手动改为 Challenge）。只有当某个 WebACL 的 WCU 超过 5000 硬上限、或单条规则复杂到无法装入一个 rule group 时才无法部署，此时工具报告 `STATUS: BLOCKED`（模板仍会写出供检查）。
+WAF pipeline 默认生成 2 个 WebACL（website + api）。一个 rule-group overflow packer 把超出的速率规则和 IP set 引用移入被引用的 rule group，从而让每个 WebACL 保持在 AWS 的硬性上限内——每 WebACL 最多 10 条速率规则、50 条引用语句（rule group 内的规则不占用这两个上限，整个 rule group 只算 WebACL 的 1 条引用）。因此引用超过 50 不再强制 per-domain 拆分。`--force-split`（每个代理域名一个 WebACL）仍可按需使用，它同样走这个 packer。每个 WebACL 包含搜索引擎标签规则（Googlebot/Bingbot/YandexBot）、Anti-DDoS（排除搜索引擎）和 always-on challenge 规则（Count 模式——用户确认后手动改为 Challenge）。只有当某个 WebACL 的 WCU 超过 5000 硬上限、或单条规则复杂到无法装入一个 rule group 时才无法部署，此时工具报告 `STATUS: BLOCKED`（模板仍会写出供检查）。
 
 **CDN 流程**（0 个 LLM 阶段 + 10 个 Python 脚本）：**🐍 解析 DNS + 生成域名配置** → **🐍 预处理规则** → **🐍 校验 IR** → **🐍 合并去重** → **🐍 校验最终 IR** → **🐍 生成共享策略** → **🐍 生成每域名 Terraform 骨架** → **🐍 生成每域名测试脚本** → **🐍 生成每域名 JS** → **🐍 校验 JS**
 
-所有 CDN 阶段都是确定性 Python 脚本，零 LLM 调用，转换过程零用户交互。Stage 1 自动解析 DNS 并生成 `domain_scope.json`。证书 ARN 在部署时由生成的 `resolve-certs.py` 按 ACM SAN 覆盖填入，不再靠 Terraform data source 去猜。整个工具（WAF + CDN）完全不依赖模型。
+所有 CDN 阶段都是确定性 Python 脚本，零 LLM 调用，转换过程零用户交互。Stage 1 自动解析 DNS 并生成域名列表。证书 ARN 在部署时由生成的 `resolve-certs.py` 按 ACM SAN 覆盖填入，不再靠 Terraform data source 去猜。整个工具（WAF + CDN）完全不依赖模型。
 
 ```mermaid
 flowchart TD
@@ -125,10 +122,7 @@ flowchart TD
 
 ```
 cloudflare-to-aws-cdn/
-├── dns_manifest.yaml
-├── domain_scope.json
-├── conversion_report.md             # 不可转换规则 + 警告
-├── ir/                              # 中间表示（仅调试用）
+├── ir/                              # 中间文件（仅调试用）
 │   ├── accumulator/
 │   ├── final/
 │   └── validation/
@@ -216,7 +210,7 @@ aws acm request-certificate \
 
 - **每个 WebACL 的引用语句数**：50（**硬限制**，不可提额；IP set + regex set + rule group + 托管规则组引用都计入）
 - **每个 WebACL 的速率规则数**：10（**硬限制**）
-- **每个 WebACL 的 WCU**：5000（**硬限制**，超过 1500 产生额外费用）
+- **每个 WebACL 的 WCU**：5000（**硬限制**，2027 年 1 月 31 日前超过 1500 要额外付费，之后超过 2500 要申请提额）
 - **每账号每区域 IP set 数量**：100（软限制，可申请提额）
 - **每账号每区域 WebACL 数量**：100（软限制）
 

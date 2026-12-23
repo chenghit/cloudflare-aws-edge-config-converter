@@ -21,7 +21,7 @@ from cdn_expr_parser import (
 from cdn_rhp_capabilities import (
     canonical_header as _canonical_rhp_header, security_capability,
 )
-from cdn_common import (emit_result, derive_cert_domain,
+from cdn_common import (clear_summary, emit_result, derive_cert_domain,
                         pattern_contains, patterns_overlap, _bad_source_key)
 from cdn_rule_processors import (
     process_redirect_rule, process_rewrite_rule, process_config_rule,
@@ -1212,7 +1212,7 @@ def _coordinate_artifacts_and_claims(ir):
                     ir, e["_source_kind"], e["_source_id"],
                     reason=(f"native {e['kind']} cross-overlaps every behavior it could apply "
                             f"to and survives on none — no CloudFront equivalent"),
-                    owned_pointers=owned_pointers)
+                    description=e.get("description", ""), owned_pointers=owned_pointers)
         else:
             # PURE overwrite loser → EXACT exact_noop (sentinel None artifact_id).
             ref = {"source_kind": e["_source_kind"], "source_id": e["_source_id"],
@@ -1363,7 +1363,7 @@ def _mark_result_non_convertible(ir, result, reason, expr=None, source_kind="rul
                                  source_id=None):
     """Record a native-mechanism result as non-convertible via the ledger channel.
     Used when native_placement() rejects a condition — so the rule lands in
-    conversion_report.md instead of being silently applied to `*` (widening) or dropped.
+    the migration report instead of being silently applied to `*` (widening) or dropped.
 
     Preserves the RESULT's subset provenance: a conditional security header reaches here
     as a response_headers_policy result carrying owned_key_segments=[["headers", name]],
@@ -1897,6 +1897,8 @@ def _replay_native_effects(ir, domain_config, origin_content):
                                "CloudFront can't apply a native setting to only part "
                                "of a behavior's traffic; scope them so one path "
                                "contains the other, or apply it at the origin"),
+                    # The varying parts on their own, so the report can group rows.
+                    "setting": e["kind"], "scope": scope, "behavior": bp,
                 })
 
 
@@ -3179,6 +3181,7 @@ def main():
 
     config_path = os.path.expanduser(sys.argv[1])
     output_dir = os.path.expanduser(sys.argv[2])
+    clear_summary(output_dir)
     single_domain = None
     if "--domain" in sys.argv:
         idx = sys.argv.index("--domain")
@@ -3186,7 +3189,7 @@ def main():
             single_domain = sys.argv[idx + 1]
 
     # Load domain_scope.json
-    scope_path = os.path.join(output_dir, "domain_scope.json")
+    scope_path = os.path.join(output_dir, "ir", "domain_scope.json")
     if not os.path.exists(scope_path):
         print(f"ERROR: {scope_path} not found", file=sys.stderr)
         _result("FATAL", 2, ACTION="FIX",
@@ -3257,6 +3260,9 @@ def main():
             out_path = os.path.join(acc_dir, f"{hostname}.json")
             with open(out_path, "w") as f:
                 json.dump(ir, f, indent=2, ensure_ascii=False)
+            err_path = os.path.join(acc_dir, f"{hostname}.error.json")
+            if os.path.exists(err_path):  # a retry that worked
+                os.remove(err_path)
             beh_count = len(ir["cache_behaviors"])
             ops_count = sum(
                 len(b["viewer_request_ops"]) + len(b["viewer_response_ops"])

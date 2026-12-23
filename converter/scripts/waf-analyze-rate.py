@@ -15,7 +15,8 @@ import json, sys, os, glob, math
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from waf_expr_parser import parse, extract_ip_sets, ParseError
 from waf_common import (classify_convertibility, NON_CONVERTIBLE_AWS_EQUIV,
-                        extract_host_scope, load_backup_json, backup_rules)
+                        unsupported_terms, reject_unsupported,
+                        load_url_normalization, load_backup_json, backup_rules)
 
 # ── Rate limit calculation ───────────────────────────────────────────────────
 
@@ -102,6 +103,9 @@ def main():
     data = load_backup_json(rate_path, "rate-limit rules")
     raw_rules = backup_rules(data, rate_path, "rate-limit rules")
 
+    url_normalization, _ = load_url_normalization(
+        find_file(config_path, "URL-Normalization.txt"))
+
     rules = []
     non_convertible_notes = []
 
@@ -124,6 +128,7 @@ def main():
 
         entry = {
             "position": i + 1,
+            "id": f"r{i + 1}",
             "name": description,
             "action": action,
             "expression": expression,
@@ -178,7 +183,7 @@ def main():
             rules.append(entry)
             for field_label, reason in struct_nc:
                 non_convertible_notes.append({
-                    "rule": description, "field": field_label, "reason": reason,
+                    "rule": description, "rule_id": entry["id"], "field": field_label, "reason": reason,
                     "aws_equivalent": "AWS WAF rate-based rule (manual)",
                     "manual_action": "Recreate this rate limit manually in AWS WAF",
                 })
@@ -194,10 +199,20 @@ def main():
             entry["parse_error"] = str(e)
             rules.append(entry)
             non_convertible_notes.append({
-                "rule": description, "field": "expression",
+                "rule": description, "rule_id": entry["id"], "field": "expression",
                 "reason": f"Parse error: {e}",
             })
             continue
+
+        # A term this converter does not support → the whole rule is left out.
+        # Dropping only the term could leave a rate limit on every request.
+        unsupported, term_notes = unsupported_terms(cond, url_normalization)
+        if unsupported:
+            reject_unsupported(entry, unsupported, non_convertible_notes)
+            rules.append(entry)
+            continue
+        if term_notes:
+            entry["conversion_notes"] = term_notes
 
         # Convertibility
         conv, pruned, nc_fields = classify_convertibility(cond)
@@ -213,7 +228,7 @@ def main():
             entry["non_convertible_reason"] = ", ".join(nc_fields)
             for f in nc_fields:
                 non_convertible_notes.append({
-                    "rule": description, "field": f,
+                    "rule": description, "rule_id": entry["id"], "field": f,
                     "reason": f"Non-convertible field in rate-limiting rule: {f}",
                     "aws_equivalent": NON_CONVERTIBLE_AWS_EQUIV.get(f, "No direct equivalent"),
                     "manual_action": f"Configure AWS equivalent for {f}",
@@ -224,10 +239,6 @@ def main():
         ip_sets = extract_ip_sets(cond, description, i + 1, scope_tag=f"r{i + 1}")
         if ip_sets:
             entry["ip_sets"] = ip_sets
-
-        # Extract host scope
-        effective_cond = cond if conv != "partial" else entry.get("convertible_conditions", cond)
-        entry["host_scope"] = extract_host_scope(effective_cond)
 
         if fallback:
             entry["_note"] = (f"Converted using fallback (10 req/600s ≈ "

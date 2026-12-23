@@ -10,7 +10,7 @@ CDN conversion: Cloudflare cache/redirect/origin rules → CloudFront Terraform.
 python3 "$REPO/converter/scripts/cdn-parse-dns.py" "$CONFIG_PATH" "$OUT/cloudflare-to-aws-cdn"
 ```
 
-Outputs: `dns_manifest.yaml` + `domain_scope.json`. No user input needed.
+Outputs: `ir/dns_manifest.yaml` + `ir/domain_scope.json`. No user input needed.
 - `STATUS: OK` → proceed to Stage 3
 - `STATUS: FATAL` → report error and stop
 

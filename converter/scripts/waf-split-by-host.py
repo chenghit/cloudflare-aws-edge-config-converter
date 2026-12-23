@@ -2,7 +2,8 @@
 """waf-split-by-host.py — Split WAF IR by domain based on host conditions.
 
 Reads waf_ir.json + DNS.txt, produces waf_ir_split.json with per-domain rule lists.
-Host conditions are stripped (redundant when WebACL serves one domain).
+Host conditions are evaluated against the domain: a rule that cannot match it is
+left out, a condition that always holds is removed, anything undecided stays.
 Scope-down is re-derived per domain based on which skip rules are present.
 
 Usage:
@@ -11,6 +12,8 @@ Usage:
 import copy, glob, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from waf_common import iter_leaves
+from waf_statements import MATCH_ALL, glob_to_regex
 
 
 def find_file(config_path, pattern):
@@ -53,113 +56,95 @@ def extract_proxied_domains(config_path):
     ))
 
 
-# ── Condition tree manipulation ──────────────────────────────────────────────
+# ── Host evaluation ──────────────────────────────────────────────────────────
 
-def _strip_host_from_and(cond):
-    """Remove http.host items from an AND condition. Returns simplified tree."""
-    if cond.get("op") != "and":
-        if "field" in cond and cond["field"] == "http.host":
-            return None
-        return cond
-    others = [item for item in cond["items"]
-              if not ("field" in item and item.get("field") == "http.host")]
-    if len(others) == 0:
+def eval_host_leaf(leaf, domain, hostname_lists):
+    """True / False when the leaf has one answer for every request to `domain`,
+    None when it must stay in the rule (not a host condition, a wildcard DNS
+    name, an unresolved list, or an operator that cannot be evaluated here)."""
+    if leaf.get("field") in ("true", "false"):
+        return leaf["field"] == "true"
+    if leaf.get("field") != "http.host" or domain.startswith("*"):
         return None
-    if len(others) == 1:
-        return others[0]
-    return {"op": "and", "items": others}
+    functions = leaf.get("functions", [])
+    if functions not in ([], ["lower"]):
+        return None
+    op, value = leaf["operator"], leaf["value"]
+    if op == "in" and isinstance(value, dict):
+        hosts = value["set"] if "set" in value else hostname_lists.get(value["list"])
+        if hosts is None:
+            return None
+        # Only a list has wildcard items; in an inline set `*` is a literal character
+        return domain in hosts or ("list" in value and any(
+            h.startswith("*.") and domain.endswith(h[1:]) for h in hosts))
+    if not isinstance(value, str):
+        return None
+    if op in ("eq", "ne"):
+        return (domain == value) == (op == "eq")
+    if op == "contains":
+        return value in domain
+    if op == "starts_with":
+        return domain.startswith(value)
+    if op == "ends_with":
+        return domain.endswith(value)
+    if op in ("wildcard", "strict_wildcard"):
+        return bool(re.search(glob_to_regex(value, op == "wildcard"), domain))
+    return None
 
 
-def _strip_host_condition(rule):
-    """Return a deep copy of rule with host conditions stripped from conditions."""
-    new_rule = copy.deepcopy(rule)
-    cond = new_rule.get("conditions") or new_rule.get("convertible_conditions")
-    if cond is None:
-        return new_rule
-    stripped = _strip_host_from_and(cond)
-    if "conditions" in new_rule and new_rule["conditions"] is not None:
-        new_rule["conditions"] = stripped
-    if "convertible_conditions" in new_rule and new_rule["convertible_conditions"] is not None:
-        new_rule["convertible_conditions"] = stripped
-    return new_rule
-
-
-def _copy_rule_with_branches(rule, branches):
-    """Create a deep copy of rule with only the given OR branches."""
-    new_rule = copy.deepcopy(rule)
-    if len(branches) == 1:
-        new_cond = branches[0]
-    else:
-        new_cond = {"op": "or", "items": branches}
-    if "conditions" in new_rule:
-        new_rule["conditions"] = new_cond
-    if "convertible_conditions" in new_rule:
-        new_rule["convertible_conditions"] = new_cond
-    # Recompute ip_sets: keep only those whose names appear in _ip_set_names in the new condition
-    referenced_names = set()
-    _collect_ip_set_names(new_cond, referenced_names)
-    new_rule["ip_sets"] = [ip for ip in rule.get("ip_sets", []) if ip["name"] in referenced_names]
-    return new_rule
-
-
-def _collect_ip_set_names(obj, result):
-    """Recursively collect _ip_set_names from condition tree."""
-    if isinstance(obj, dict):
-        for name in obj.get("_ip_set_names", []):
-            result.add(name)
-        for v in obj.values():
-            if isinstance(v, (dict, list)):
-                _collect_ip_set_names(v, result)
-    elif isinstance(obj, list):
-        for item in obj:
-            _collect_ip_set_names(item, result)
+def fold_for_domain(cond, domain, hostname_lists):
+    """Evaluate the host conditions of a tree for one domain. Returns True, False
+    or the condition tree that is left to evaluate per request."""
+    op = cond.get("op")
+    if op == "not":
+        inner = fold_for_domain(cond["item"], domain, hostname_lists)
+        return (not inner) if isinstance(inner, bool) else {"op": "not", "item": inner}
+    if op in ("and", "or"):
+        absorbing = op == "or"  # True decides an OR, False decides an AND
+        kept = []
+        for item in cond["items"]:
+            r = fold_for_domain(item, domain, hostname_lists)
+            if r is absorbing:
+                return absorbing
+            if not isinstance(r, bool):
+                kept.append(r)
+        if not kept:
+            return not absorbing
+        return kept[0] if len(kept) == 1 else {"op": op, "items": kept}
+    r = eval_host_leaf(cond, domain, hostname_lists)
+    return cond if r is None else r
 
 
 # ── Rule assignment ──────────────────────────────────────────────────────────
 
-def rules_for_domain(all_rules, domain, warnings):
-    """Return list of rules applicable to this domain, with host conditions stripped."""
+def _rule_tree(rule):
+    """The tree the generator would emit (see waf-generate-cfn.rule_conditions)."""
+    return rule.get("convertible_conditions" if rule.get("convertibility") == "partial"
+                    else "conditions")
+
+
+def rules_for_domain(all_rules, domain, hostname_lists):
+    """Rules that can match requests to this domain, host conditions evaluated."""
     result = []
     for rule in all_rules:
-        scope = rule.get("host_scope", {"type": "global"})
-        scope_type = scope.get("type", "global")
-
-        if scope_type == "global":
-            result.append(copy.deepcopy(rule))
-
-        elif scope_type == "single_host":
-            if scope["hosts"][0] == domain:
-                result.append(_strip_host_condition(rule))
-
-        elif scope_type == "multi_host":
-            if domain in scope["hosts"]:
-                result.append(_strip_host_condition(rule))
-
-        elif scope_type == "contains":
-            matched = False
-            for keyword in scope.get("contains", []):
-                if keyword in domain:
-                    matched = True
-                    break
-            if matched:
-                result.append(_strip_host_condition(rule))
-
-        elif scope_type == "branched":
-            applicable = []
-            for branch in scope.get("branches", []):
-                if branch["host"] is None:
-                    applicable.append(copy.deepcopy(branch["condition"]))
-                elif branch.get("host_op") == "eq" and branch["host"] == domain:
-                    stripped = _strip_host_from_and(copy.deepcopy(branch["condition"])) if branch["condition"] else None
-                    if stripped:
-                        applicable.append(stripped)
-                elif branch.get("host_op") == "contains" and branch["host"] in domain:
-                    stripped = _strip_host_from_and(copy.deepcopy(branch["condition"])) if branch["condition"] else None
-                    if stripped:
-                        applicable.append(stripped)
-            if applicable:
-                result.append(_copy_rule_with_branches(rule, applicable))
-
+        if rule.get("convertibility") == "no":
+            continue
+        tree = _rule_tree(rule)
+        folded = True if tree is None else fold_for_domain(tree, domain, hostname_lists)
+        if folded is False:
+            continue
+        new_rule = copy.deepcopy(rule)
+        if folded is True:
+            # A rate rule without a condition counts every request; a custom rule
+            # needs an explicit match-all statement.
+            folded = None if "aws_limit" in rule else MATCH_ALL
+        new_rule["conditions"] = folded
+        if "convertible_conditions" in new_rule:
+            new_rule["convertible_conditions"] = folded
+        names = {n for leaf in iter_leaves(folded or MATCH_ALL)
+                 for n in leaf.get("_ip_set_names", [])}
+        new_rule["ip_sets"] = [s for s in rule.get("ip_sets", []) if s["name"] in names]
+        result.append(copy.deepcopy(new_rule))
     return result
 
 
@@ -179,18 +164,6 @@ def _rederive_scope_down(rules):
         else:
             rule["scope_down"] = {"skip_all_remaining_custom_rules": skip_all_remaining_seen}
     return skip_ratelimit_seen
-
-
-def _check_unmatched_contains(all_rules, domains, warnings):
-    """Warn about host contains rules that match no domain."""
-    for rule in all_rules:
-        scope = rule.get("host_scope", {})
-        if scope.get("type") == "contains":
-            for keyword in scope.get("contains", []):
-                if not any(keyword in d for d in domains):
-                    warnings.append(
-                        f"Rule '{rule['name']}' has host contains \"{keyword}\" "
-                        f"but no proxied domain matches. Rule excluded from all WebACLs.")
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -219,16 +192,17 @@ def main():
     all_ip_access = ir.get("ip_access_rules", {}).get("rules", [])
 
     warnings = []
-    _check_unmatched_contains(all_custom + all_rate, domains, warnings)
+    hostname_lists = {l["name"]: l.get("items", []) for l in ir.get("ip_lists", [])
+                      if l.get("conversion") == "hostname_set"}
 
     # Split per domain
-    split_result = {"domains": {}, "warnings": warnings}
+    split_result = {"domains": {}, "match_warnings": warnings}
     global_count = 0
     host_specific_count = 0
 
     for domain in domains:
-        custom_rules = rules_for_domain(all_custom, domain, warnings)
-        rate_rules = rules_for_domain(all_rate, domain, warnings)
+        custom_rules = rules_for_domain(all_custom, domain, hostname_lists)
+        rate_rules = rules_for_domain(all_rate, domain, hostname_lists)
         ip_rules = [copy.deepcopy(r) for r in all_ip_access]  # always global
 
         # Re-derive scope_down for this domain's custom rules
@@ -247,15 +221,25 @@ def main():
             "ip_access_rules": ip_rules,
         }
 
-    # Count global vs host-specific
-    for rule in all_custom + all_rate:
-        scope = rule.get("host_scope", {})
-        if scope.get("type", "global") == "global":
-            global_count += 1
-        else:
-            host_specific_count += 1
+    # Report rules no WebACL carries, and count global vs host-specific
+    used = {(k, r["position"]) for d in split_result["domains"].values()
+            for k in ("custom_rules", "rate_limiting_rules") for r in d[k]}
+    for key, rules in (("custom_rules", all_custom), ("rate_limiting_rules", all_rate)):
+        for rule in rules:
+            if rule.get("convertibility") == "no":
+                continue
+            tree = _rule_tree(rule)
+            if tree and any(l.get("field") == "http.host" for l in iter_leaves(tree)):
+                host_specific_count += 1
+            else:
+                global_count += 1
+            if (key, rule["position"]) not in used:
+                warnings.append(f"{'Custom' if key == 'custom_rules' else 'Rate limiting'} rule "
+                                f"{rule['position']} '{rule['name']}' matches no proxied domain in DNS.txt, "
+                                f"so no WebACL contains it.")
 
     # Preserve top-level IR fields
+    split_result["url_normalization"] = ir["url_normalization"]
     split_result["ip_lists"] = ir.get("ip_lists", [])
     split_result["skip_labels_present"] = ir.get("custom_rules", {}).get("skip_labels_present", {})
     split_result["non_convertible_notes"] = ir.get("non_convertible_notes", [])

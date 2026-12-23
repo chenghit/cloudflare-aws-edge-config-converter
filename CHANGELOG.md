@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-23
+
+The project is maintained again. The archive notice is gone from the README.
+
+### WAF converter: no more guesses
+
+The converter used to guess when it met a condition it could not convert, and still reported `STATUS: OK`. Some guesses blocked everyone or opened a bypass. Now a rule with an unknown field, operator or function is left out as a whole and reported. The same goes for `http.request.full_uri`, which AWS WAF has no field for. Conditions that AWS cannot match are still removed from a rule as before, and `docs/limitations.md` explains what that does to each action.
+
+- JA3 and JA4 (`cf.bot_management.ja3_hash`, `cf.bot_management.ja4`) are converted. The rest of `cf.bot_management.*` stays non-convertible.
+- Text transformations: `lower()`, `url_decode()` and case-insensitive operators are converted. Path conditions are normalized according to `URL-Normalization.txt`, so `/%61dmin` no longer slips past a rule for `/admin`.
+- The expression parser accepts `&&`, `||`, `!`, raw strings, nested functions and IPv6 addresses with letters. It handles escaped characters as Cloudflare does.
+- A skip rule that is not converted no longer adds an exemption to later rules.
+- `--force-split` evaluates host conditions for each domain and keeps rule groups in the same stack as their WebACL. Wildcard DNS names no longer produce an invalid WebACL name.
+- When the WAF template needs several stacks, the run lists every template file and removes the files of an earlier single-stack run.
+- `*.example.com` in a hostname list matches all subdomains. It used to match nothing.
+- A country condition with more than 50 codes is divided over several statements. AWS rejected the old output.
+- A pattern that also matches an empty value, such as `^$`, matches requests without the header, as on Cloudflare. A pattern that matches everything, such as `.*`, becomes a match-all condition, because AWS rejects it at deployment.
+- The expression `true` is converted. Extra brackets such as `a and (b and c)` no longer stop the run.
+- The WCU calculation charges a shared transformation chain once per container, and the generator removes duplicate conditions. In the example configuration the larger WebACL went from 2,005 to 1,716 WCU.
+- New `test/test_waf_semantics.py` compares the Cloudflare and AWS result of every supported field and operator on sample requests.
+
+### One report instead of scattered Markdown files
+
+`generate-report.py` writes `migration-report.html` at the top of the output folder. It replaces `README_aws-waf-deployment.md` and `conversion_report.md`, and covers WAF and CDN on one page: status, blockers, excluded domains, conversion results and deployment steps. Repeated items are grouped, so the 2,796 CDN entries of the example configuration fit in about 25 rows.
+
+- All intermediate files moved into `cloudflare-to-aws-waf/ir/` and `cloudflare-to-aws-cdn/ir/`. Only files you deploy or read stay outside. Rerun the conversion instead of resuming output from an older version.
+- The page puts the WebACL ARN into `web_acl_id` of the CDN Terraform. The old instructions used `aws wafv2 associate-web-acl`, which does not support CloudFront.
+- The header that AWS WAF inserts is called `x-amzn-waf-<name>`. The old WAF + Custom Header instructions left out the prefix.
+
 ## 2026-08-13
 
 ### WAF + CDN converter: correctness fixes (fail closed on bad input, faithful semantics)

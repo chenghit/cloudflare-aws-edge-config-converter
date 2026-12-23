@@ -5,13 +5,25 @@ Also provides a serializer for round-trip validation.
 
 Grammar:
   expr     = or_expr
-  or_expr  = and_expr ("or" and_expr)*
-  and_expr = not_expr ("and" not_expr)*
-  not_expr = "not" not_expr | atom
-  atom     = "(" expr ")" | func_call | field_op_value | bool_field
+  or_expr  = and_expr (("or" | "||") and_expr)*
+  and_expr = not_expr (("and" | "&&") not_expr)*
+  not_expr = ("not" | "!") not_expr | atom
+  atom     = "(" expr ")" | match_call | operand [op value]
+  operand  = field | func "(" operand ["," option] ")"
+
+Leaf conditions are {"field", "operator", "value"} plus, when the field is
+wrapped in functions, "functions": a list in the order Cloudflare applies them
+(innermost first), drawn from _WRAP_FUNCS.
+
+Values are typed so that a literal can never be mistaken for a list or a set:
+  "text" / 123 / True   a plain string, number or boolean
+  {"ip": "1.2.3.0/24"}  an unquoted IP, CIDR or IP range
+  {"list": "name"}      a list reference ($name)
+  {"set": [...]}        an inline set of the plain/ip items above
 """
 
 from __future__ import annotations
+import ipaddress
 import re
 from enum import Enum, auto
 from typing import Any
@@ -20,6 +32,7 @@ from typing import Any
 
 class TT(Enum):
     FIELD = auto()
+    IP = auto()         # address, CIDR or a..b range
     STRING = auto()
     NUMBER = auto()
     LBRACE = auto()     # {
@@ -42,11 +55,12 @@ _OP_NORMALIZE = {
     "==": "eq", "!=": "ne", "~": "matches",
     ">": "gt", "<": "lt", ">=": "ge", "<=": "le",
 }
-# Functions recognized as operators in conditions tree
-_FUNC_OPS = {"starts_with", "ends_with", "lower", "upper", "len"}
+# Functions that are themselves a comparison: starts_with(operand, "value")
+_MATCH_FUNCS = {"starts_with", "ends_with"}
+# Functions that wrap the left-hand operand
+_WRAP_FUNCS = {"lower", "upper", "len", "url_decode"}
 
-# Fields that are bare booleans (used without operator)
-_BOOL_FIELDS = {"ssl"}
+_IP_RE = re.compile(r'[0-9A-Fa-f:]*[:.][0-9A-Fa-f:.]*(?:/\d+)?')
 
 # Known Cloudflare field prefixes (for reference — tokenizer uses character-based scanning)
 # Fields are identified by isalpha/isalnum + '._' characters in the tokenizer.
@@ -97,6 +111,19 @@ def tokenize(expr: str) -> list[Token]:
             tokens.append(Token(TT.DOLLAR, '$', pos))
             i += 1
 
+        # C-like logical operators
+        elif expr[i:i+2] == '&&':
+            tokens.append(Token(TT.AND, 'and', pos))
+            i += 2
+        elif expr[i:i+2] == '||':
+            tokens.append(Token(TT.OR, 'or', pos))
+            i += 2
+        elif expr[i:i+2] == '^^':
+            raise ParseError("The xor operator is not supported", pos, expr)
+        elif expr[i] == '!' and expr[i+1:i+2] != '=':
+            tokens.append(Token(TT.NOT, 'not', pos))
+            i += 1
+
         # Two-char C-like operators
         elif expr[i:i+2] in ('==', '!=', '>=', '<='):
             tokens.append(Token(TT.OP, expr[i:i+2], pos))
@@ -108,45 +135,40 @@ def tokenize(expr: str) -> list[Token]:
             tokens.append(Token(TT.OP, '~', pos))
             i += 1
 
-        # Quoted string: "..." or r"..."
-        elif expr[i] == '"' or (expr[i] == 'r' and i + 1 < n and expr[i+1] == '"'):
-            raw = expr[i] == 'r'
-            if raw:
-                i += 1  # skip 'r'
-            i += 1  # skip opening "
+        # Raw string: r"..." or r#"..."# (any number of #)
+        elif expr[i] == 'r' and re.match(r'#*"', expr[i+1:]):
+            hashes = re.match(r'#*', expr[i+1:]).group()
+            start = i + 1 + len(hashes) + 1
+            end = expr.find('"' + hashes, start)
+            if end < 0:
+                raise ParseError("Unterminated raw string", pos, expr)
+            tokens.append(Token(TT.STRING, (True, expr[start:end]), pos))
+            i = end + 1 + len(hashes)
+
+        # Quoted string. Its escapes depend on the operator, so the token keeps
+        # the source text and the parser decodes it.
+        elif expr[i] == '"':
+            i += 1
             start = i
             while i < n and expr[i] != '"':
-                if not raw and expr[i] == '\\':
-                    i += 2  # skip escaped char
-                else:
-                    i += 1
-            val = expr[start:i]
-            if i < n:
-                i += 1  # skip closing "
-            tokens.append(Token(TT.STRING, val, pos))
+                i += 2 if expr[i] == '\\' else 1
+            if i >= n:
+                raise ParseError("Unterminated string", pos, expr)
+            tokens.append(Token(TT.STRING, (False, expr[start:i]), pos))
+            i += 1
 
-        # Number or IP address (starts with digit or negative number)
+        # IP address, CIDR or range (IPv6 may start with a letter or a colon)
+        elif (m := _IP_RE.match(expr, i)) and _is_ip_literal(m.group()):
+            tokens.append(Token(TT.IP, m.group(), pos))
+            i = m.end()
+
+        # Number
         elif expr[i].isdigit() or (expr[i] == '-' and i + 1 < n and expr[i+1].isdigit()):
-            start = i
-            if expr[i] == '-':
-                i += 1
-            # Consume digits, dots, colons, slashes (covers IPs, CIDRs, IPv6, IP ranges)
-            while i < n and (expr[i].isalnum() or expr[i] in '.:/'):
-                i += 1
-            # Also consume IP ranges: 1.2.3.4..5.6.7.8
-            if i < n and expr[i] == '.' and i + 1 < n and expr[i+1] == '.':
-                i += 2  # skip ..
-                while i < n and (expr[i].isalnum() or expr[i] in '.:/'):
-                    i += 1
-            val = expr[start:i]
-            # Determine if it's a number or an IP/CIDR token
-            if re.fullmatch(r'-?\d+', val):
-                tokens.append(Token(TT.NUMBER, int(val), pos))
-            elif re.fullmatch(r'-?\d+\.\d+', val):
-                tokens.append(Token(TT.NUMBER, float(val), pos))
-            else:
-                # IP address, CIDR, IPv6, IP range — treat as FIELD token
-                tokens.append(Token(TT.FIELD, val, pos))
+            m = re.compile(r'-?\d+(\.\d+)?').match(expr, i)
+            i = m.end()
+            if i < n and (expr[i].isalnum() or expr[i] in '._:/'):
+                raise ParseError(f"Malformed number or address: {expr[pos:i+1]!r}", pos, expr)
+            tokens.append(Token(TT.NUMBER, float(m.group()) if m.group(1) else int(m.group()), pos))
 
         # Word: keyword, operator, field, or function name
         elif expr[i].isalpha() or expr[i] == '_':
@@ -171,10 +193,10 @@ def tokenize(expr: str) -> list[Token]:
                 tokens.append(Token(TT.OR, "or", pos))
             elif word == "not":
                 tokens.append(Token(TT.NOT, "not", pos))
+            elif word == "xor":
+                raise ParseError("The xor operator is not supported", pos, expr)
             elif word in _OP_ENGLISH:
                 tokens.append(Token(TT.OP, word, pos))
-            elif word in _FUNC_OPS:
-                tokens.append(Token(TT.FIELD, word, pos))  # treat as FIELD, parser handles func calls
             else:
                 tokens.append(Token(TT.FIELD, word, pos))
         else:
@@ -182,6 +204,42 @@ def tokenize(expr: str) -> list[Token]:
 
     tokens.append(Token(TT.EOF, None, len(expr)))
     return tokens
+
+
+def _is_ip_literal(text: str) -> bool:
+    try:
+        to_cidrs(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _unescape(raw: bool, text: str, operator: str, pos: int, expr: str) -> str:
+    """Decode a string literal the way Cloudflare does for this operator.
+
+    After `matches` a quoted string holds a regex: backslashes belong to the
+    regex and stay, except that `\\"` outside a character class is a plain quote.
+    Everywhere else only `\\"` and `\\\\` are escapes. Raw strings are literal."""
+    if raw:
+        return text
+    out, i, in_class = [], 0, False
+    while i < len(text):
+        c = text[i]
+        if c != "\\":
+            if operator == "matches":
+                in_class = c == "[" or (in_class and c != "]")
+            out.append(c)
+            i += 1
+            continue
+        nxt = text[i+1:i+2]
+        if operator == "matches":
+            out.append('"' if nxt == '"' and not in_class else c + nxt)
+        elif nxt in ('"', "\\"):
+            out.append(nxt)
+        else:
+            raise ParseError(f"Unsupported escape sequence in string: {c + nxt!r}", pos, expr)
+        i += 2
+    return "".join(out)
 
 
 # ── Parser ───────────────────────────────────────────────────────────────────
@@ -228,7 +286,7 @@ class Parser:
         while self.peek().type == TT.OR:
             self.advance()
             items.append(self.parse_and())
-        return items[0] if len(items) == 1 else {"op": "or", "items": items}
+        return _flat("or", items)
 
     def parse_and(self) -> dict:
         left = self.parse_not()
@@ -236,7 +294,7 @@ class Parser:
         while self.peek().type == TT.AND:
             self.advance()
             items.append(self.parse_not())
-        return items[0] if len(items) == 1 else {"op": "and", "items": items}
+        return _flat("and", items)
 
     def parse_not(self) -> dict:
         if self.peek().type == TT.NOT:
@@ -254,122 +312,87 @@ class Parser:
             self.expect(TT.RPAREN)
             return result
 
-        # Function call: starts_with(...), ends_with(...), lower(...), len(...)
-        if t.type == TT.FIELD and t.value in _FUNC_OPS:
-            return self.parse_func_call()
-
-        # Field-based expression
         if t.type == TT.FIELD:
-            return self.parse_field_expr()
+            if t.value in _MATCH_FUNCS and self._next_is_call():
+                return self.parse_match_call()
+            return self.parse_comparison()
 
         raise ParseError(f"Unexpected token: {t.type.name} ({t.value!r})", t.pos, self.expr)
 
-    def parse_func_call(self) -> dict:
-        func_tok = self.advance()  # function name
-        func_name = func_tok.value
+    def _next_is_call(self) -> bool:
+        return self.tokens[self.pos + 1].type == TT.LPAREN
 
-        # lower(field) op value  →  { field, op, value, transform: "lowercase" }
-        if func_name == "lower":
-            self.expect(TT.LPAREN)
-            field = self.expect(TT.FIELD).value
-            self.expect(TT.RPAREN)
-            op_tok = self.expect(TT.OP)
-            op = _OP_NORMALIZE.get(op_tok.value, op_tok.value)
-            value = self.parse_value()
-            return {"field": field, "operator": op, "value": value, "transform": "lowercase"}
+    def parse_operand(self) -> dict:
+        """field, or a field wrapped in functions → {"field"[, "functions"]}"""
+        t = self.expect(TT.FIELD)
+        if self.peek().type != TT.LPAREN:
+            return {"field": t.value}
+        if t.value not in _WRAP_FUNCS:
+            raise ParseError(f"Unsupported function: {t.value}()", t.pos, self.expr)
+        self.advance()
+        inner = self.parse_operand()
+        name = t.value
+        if self.peek().type == TT.COMMA:
+            self.advance()
+            opt = self.expect(TT.STRING).value[1]
+            if name != "url_decode" or opt != "r":
+                raise ParseError(f"Unsupported option {opt!r} for {name}()", t.pos, self.expr)
+            name = "url_decode_recursive"
+        self.expect(TT.RPAREN)
+        return {**inner, "functions": inner.get("functions", []) + [name]}
 
-        # upper(field) op value
-        if func_name == "upper":
-            self.expect(TT.LPAREN)
-            field = self.expect(TT.FIELD).value
-            self.expect(TT.RPAREN)
-            op_tok = self.expect(TT.OP)
-            op = _OP_NORMALIZE.get(op_tok.value, op_tok.value)
-            value = self.parse_value()
-            return {"field": field, "operator": op, "value": value, "transform": "uppercase"}
+    def parse_match_call(self) -> dict:
+        name = self.advance().value
+        self.expect(TT.LPAREN)
+        operand = self.parse_operand()
+        self.expect(TT.COMMA)
+        value = self.parse_value(name)
+        self.expect(TT.RPAREN)
+        return {"operator": name, "value": value, **operand}
 
-        # starts_with(field, value)  →  { field, operator: "starts_with", value }
-        # ends_with(field, value)
-        if func_name in ("starts_with", "ends_with"):
-            self.expect(TT.LPAREN)
-            field = self.expect(TT.FIELD).value
-            self.expect(TT.COMMA)
-            value = self.parse_value()
-            self.expect(TT.RPAREN)
-            return {"field": field, "operator": func_name, "value": value}
+    def parse_comparison(self) -> dict:
+        operand = self.parse_operand()
+        if self.peek().type != TT.OP:
+            # No operator follows: a bare boolean field such as `ssl`
+            return {"operator": "eq", "value": True, **operand}
+        tok = self.advance().value
+        op = _OP_NORMALIZE.get(tok, tok)
+        return {"operator": op, "value": self.parse_value(op), **operand}
 
-        # len(field) op number  →  { field, operator: op, value: number }
-        if func_name == "len":
-            self.expect(TT.LPAREN)
-            field = self.expect(TT.FIELD).value
-            self.expect(TT.RPAREN)
-            op_tok = self.expect(TT.OP)
-            op = _OP_NORMALIZE.get(op_tok.value, op_tok.value)
-            value = self.parse_value()
-            return {"field": field, "operator": op, "value": value, "size_check": True}
-
-        raise ParseError(f"Unknown function: {func_name}", func_tok.pos, self.expr)
-
-    def parse_field_expr(self) -> dict:
-        field_tok = self.advance()
-        field = field_tok.value
-
-        # Check if next token is an operator
-        if self.peek().type == TT.OP:
-            op_tok = self.advance()
-            op = _OP_NORMALIZE.get(op_tok.value, op_tok.value)
-            value = self.parse_value()
-            return {"field": field, "operator": op, "value": value}
-
-        # Check for "in" operator (already tokenized as OP)
-        # If no operator follows, it's a bare boolean field
-        return {"field": field, "operator": "eq", "value": True}
-
-    def parse_value(self) -> Any:
+    def parse_value(self, operator: str = "eq") -> Any:
         t = self.peek()
-
-        # Quoted string
-        if t.type == TT.STRING:
-            self.advance()
-            return t.value
-
-        # Number
-        if t.type == TT.NUMBER:
-            self.advance()
-            return t.value
-
-        # Named list: $list_name
         if t.type == TT.DOLLAR:
             self.advance()
-            name_tok = self.expect(TT.FIELD)
-            return f"${name_tok.value}"
-
-        # Inline set: { val1 val2 val3 }
+            return {"list": self.expect(TT.FIELD).value}
         if t.type == TT.LBRACE:
-            return self.parse_inline_set()
+            self.advance()
+            items = []
+            while self.peek().type != TT.RBRACE:
+                items.append(self.parse_scalar(operator))
+            self.advance()
+            return {"set": items}
+        return self.parse_scalar(operator)
 
+    def parse_scalar(self, operator: str) -> Any:
+        t = self.advance()
+        if t.type == TT.STRING:
+            return _unescape(*t.value, operator, t.pos, self.expr)
+        if t.type == TT.NUMBER:
+            return t.value
+        if t.type == TT.IP:
+            return {"ip": t.value}
+        if t.type == TT.FIELD and t.value in ("true", "false"):
+            return t.value == "true"
         raise ParseError(f"Expected value, got {t.type.name} ({t.value!r})", t.pos, self.expr)
 
-    def parse_inline_set(self) -> str:
-        """Parse { ... } and return as raw string including braces."""
-        self.expect(TT.LBRACE)
-        items = []
-        while self.peek().type != TT.RBRACE:
-            t = self.peek()
-            if t.type == TT.STRING:
-                self.advance()
-                items.append(f'"{t.value}"')
-            elif t.type == TT.NUMBER:
-                self.advance()
-                items.append(str(t.value))
-            elif t.type == TT.FIELD:
-                # IP addresses, CIDR, IP ranges (e.g., 200.1.1.1, 2000::1, 10.0.0.0/24)
-                self.advance()
-                items.append(t.value)
-            else:
-                raise ParseError(f"Unexpected token in set: {t.type.name}", t.pos, self.expr)
-        self.expect(TT.RBRACE)
-        return "{" + " ".join(items) + "}"
+
+def _flat(op: str, items: list) -> dict:
+    """AND/OR node. Brackets around the same operator carry no meaning, so
+    `a and (b and c)` and `a and b and c` give the same tree."""
+    flat = []
+    for i in items:
+        flat += i["items"] if i.get("op") == op else [i]
+    return flat[0] if len(flat) == 1 else {"op": op, "items": flat}
 
 
 # ── Serializer (conditions tree → expression string) ─────────────────────────
@@ -389,33 +412,18 @@ def serialize(cond: dict) -> str:
             return f"not {child}"
 
     # Leaf condition
-    field = cond["field"]
+    operand = cond["field"]
+    for fn in cond.get("functions", []):
+        operand = (f'url_decode({operand}, "r")' if fn == "url_decode_recursive"
+                   else f"{fn}({operand})")
     operator = cond["operator"]
     value = cond["value"]
-    transform = cond.get("transform")
-
-    # Function-style operators
-    if operator in ("starts_with", "ends_with"):
-        return f'{operator}({field}, {_format_value(value)})'
-
-    # Transform wrapper
-    if transform == "lowercase":
-        return f'lower({field}) {operator} {_format_value(value)}'
-    if transform == "uppercase":
-        return f'upper({field}) {operator} {_format_value(value)}'
-
-    # Size check
-    if cond.get("size_check"):
-        return f'len({field}) {operator} {_format_value(value)}'
-
-    # Bare boolean
+    if operator in _MATCH_FUNCS:
+        return f'{operator}({operand}, {_format_value(value, operator)})'
     if operator == "eq" and value is True:
-        return field
-
-    # Serializer operator name mapping (internal → Cloudflare expression syntax)
+        return operand
     op_out = "strict wildcard" if operator == "strict_wildcard" else operator
-
-    return f'{field} {op_out} {_format_value(value)}'
+    return f'{operand} {op_out} {_format_value(value, operator)}'
 
 
 def _serialize_child(cond: dict, parent_op: str) -> str:
@@ -431,16 +439,23 @@ def _serialize_child(cond: dict, parent_op: str) -> str:
     return s
 
 
-def _format_value(value: Any) -> str:
+def _format_value(value: Any, operator: str) -> str:
     if isinstance(value, bool):
         return str(value).lower()
-    if isinstance(value, str):
-        if value.startswith("$") or value.startswith("{"):
-            return value
-        return f'"{value}"'
     if isinstance(value, (int, float)):
         return str(value)
-    return repr(value)
+    if isinstance(value, dict):
+        if "ip" in value:
+            return value["ip"]
+        if "list" in value:
+            return f"${value['list']}"
+        return "{" + " ".join(_format_value(v, operator) for v in value["set"]) + "}"
+    if '"' in value or "\\" in value:
+        hashes = "#"
+        while '"' + hashes in value:
+            hashes += "#"
+        return f'r{hashes}"{value}"{hashes}'
+    return f'"{value}"'
 
 
 # ── Round-trip structural comparison ─────────────────────────────────────────
@@ -456,11 +471,10 @@ def _normalize_tree(cond: dict) -> dict:
             return {"op": op, "items": items}
         if op == "not":
             return {"op": "not", "item": _normalize_tree(cond["item"])}
-    # Leaf — normalize value for IP sets (sort items)
+    # Leaf — the order of items in a set carries no meaning
     result = dict(cond)
-    if isinstance(result.get("value"), str) and result["value"].startswith("{"):
-        inner = result["value"][1:-1].split()
-        result["value"] = "{" + " ".join(sorted(inner)) + "}"
+    if isinstance(result.get("value"), dict) and "set" in result["value"]:
+        result["value"] = {"set": sorted(result["value"]["set"], key=repr)}
     return result
 
 
@@ -501,6 +515,26 @@ def is_ipv6(addr: str) -> bool:
     return ":" in addr.split("/")[0]
 
 
+def to_cidrs(text: str) -> list[str]:
+    """CIDRs covering a Cloudflare address, CIDR or `a..b` range. Raises
+    ValueError on anything else. AWS IP sets reject /0, so it is split in two."""
+    if ".." in text:
+        first, last = (ipaddress.ip_address(p) for p in text.split("..", 1))
+        if first.version != last.version:
+            raise ValueError(f"mixed address families in range: {text}")
+        nets = list(ipaddress.summarize_address_range(first, last))
+    else:
+        nets = [ipaddress.ip_network(text, strict=False)]
+    return [str(n) for net in nets
+            for n in (net.subnets() if net.prefixlen == 0 else [net])]
+
+
+def ip_values(value: Any) -> list[str]:
+    """The address strings in an ip.src value: one address or an inline set."""
+    items = value["set"] if isinstance(value, dict) and "set" in value else [value]
+    return [v["ip"] if isinstance(v, dict) else str(v) for v in items]
+
+
 def ensure_cidr(addr: str) -> str:
     if "/" in addr:
         return addr
@@ -509,7 +543,7 @@ def ensure_cidr(addr: str) -> str:
 
 def extract_ip_sets(cond: dict, rule_name: str, position: int = 0,
                     scope_tag: str = "") -> list[dict]:
-    """Walk conditions tree, find all ip.src in {...} leaves, extract IP sets.
+    """Walk conditions tree, find all ip.src leaves with literal addresses, extract IP sets.
     Returns list of {"name": ..., "addresses": [...]} dicts.
     Also annotates each leaf node with "_ip_set_names" for generator matching.
 
@@ -540,12 +574,11 @@ def extract_ip_sets(cond: dict, rule_name: str, position: int = 0,
                 _walk(node["item"])
             return
 
-        # Leaf: check for inline IP set
-        if node.get("field", "") == "ip.src" and node.get("operator") in ("in", "not_in"):
-            value = node.get("value", "")
-            if isinstance(value, str) and value.startswith("{") and not value.startswith("${"):
-                addrs = value[1:-1].split()
-                addrs = [ensure_cidr(a) for a in addrs]
+        # Leaf: inline IP set, or a single address compared with eq / ne
+        if node.get("field", "") == "ip.src" and node.get("operator") in ("in", "eq", "ne"):
+            value = node.get("value")
+            if isinstance(value, dict) and "list" not in value:
+                addrs = [c for a in ip_values(value) for c in to_cidrs(a)]
                 v4 = [a for a in addrs if not is_ipv6(a)]
                 v6 = [a for a in addrs if is_ipv6(a)]
                 suffix = f"_{_counter[0]}" if _counter[0] > 0 else ""

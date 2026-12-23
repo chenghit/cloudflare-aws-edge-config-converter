@@ -97,7 +97,7 @@ def main():
     output_dir = os.path.expanduser(sys.argv[1])
     final_dir = os.path.join(output_dir, "ir", "final")
     val_dir = os.path.join(output_dir, "ir", "validation", "final")
-    manifest_path = os.path.join(output_dir, "shared", "dedup_manifest.json")
+    manifest_path = os.path.join(output_dir, "ir", "dedup_manifest.json")
     os.makedirs(val_dir, exist_ok=True)
 
     # Load dedup manifest
@@ -123,9 +123,8 @@ def main():
             if req_field not in v:
                 manifest_errors.append(f"Check6: policy '{pid}' missing field '{req_field}'")
 
-    report_path = os.path.join(output_dir, "conversion_report.md")
-    if not os.path.exists(report_path):
-        manifest_errors.append("conversion_report.md not found")
+    if not os.path.exists(os.path.join(output_dir, "ir", "cdn_summary.json")):
+        manifest_errors.append("cdn_summary.json not found")
 
     if not os.path.isdir(final_dir):
         print(f"ERROR: {final_dir} not found", file=sys.stderr)

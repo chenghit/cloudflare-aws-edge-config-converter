@@ -4,17 +4,27 @@
 
 This guide explains the output structure and deployment steps for each pipeline.
 
+Open `migration-report.html` first. It has the deployment steps for your configuration, with the right template names, domains and WebACLs. This guide gives the background.
+
+```
+<output folder>/
+├── migration-report.html           # Results and deployment steps (start here)
+├── cloudflare-to-aws-waf/
+└── cloudflare-to-aws-cdn/
+```
+
+Deploy WAF first, then CDN. The CDN configuration refers to the WebACL, so it has to exist already.
+
 ## WAF Pipeline Output
 
 ```
 cloudflare-to-aws-waf/
-├── waf_ir_ip.json                  # IP lists + access rules IR
-├── waf_ir_custom.json              # Custom rules IR
-├── waf_ir_rate.json                # Rate-limiting rules IR
-├── waf_ir.json                     # Merged IR (all rule types)
-├── waf-cloudformation.json         # CloudFormation template (deploy this)
-└── README_aws-waf-deployment.md    # Auto-generated deployment notes
+├── waf-cloudformation.json          # CloudFormation template (deploy this)
+├── waf-cloudformation.readable.json # Same rules with line breaks (for reading only)
+└── ir/                              # Intermediate files (debug only)
 ```
+
+A template over 1 MB is split into `waf-cloudformation-ipsets.json` and one or more `waf-cloudformation-webacls-<n>.json`. Deploy them in that order.
 
 ### WAF deployment
 
@@ -35,13 +45,15 @@ managed rule groups. CloudFormation handles resource ordering automatically.
 
 - WAF resources with `Scope: CLOUDFRONT` must be in `us-east-1`.
 - **Default: two Web ACLs** — `waf-website` (search engine labeling + Anti-DDoS challenge + always-on challenge) and `waf-api-file` (Anti-DDoS challenge disabled, block sensitivity MEDIUM). A rule-group overflow packer keeps each WebACL under AWS's hard per-WebACL caps (10 rate-based rules, 50 reference statements) by moving overflow into referenced rule groups — so exceeding 50 references no longer forces a per-host split.
-- **`--force-split`** generates one WebACL per proxied domain (host conditions stripped) if you want it for other reasons; it uses the same packer.
+- **`--force-split`** generates one WebACL per proxied domain if you want it for other reasons; it uses the same packer.
 - If a WebACL would exceed the 5000-WCU hard cap, or a single rule is too complex to fit one rule group, the generator still writes the template but reports `STATUS: BLOCKED` — do **not** deploy it; simplify the offending rules and re-run.
-- **Optional pre-deploy check**: `python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` reconciles each rule group's declared `Capacity` against AWS `CheckCapacity`. The local WCU is already calculator-exact, so this is a safety net, not a required step; without a profile, deploy as-is.
+- **Optional pre-deploy check**: `python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` reconciles each rule group's declared `Capacity` against AWS `CheckCapacity`. The WCU numbers come from a local calculation, so run this check if you have a profile. Without one, deploy as-is.
 - All managed rules use Count mode for initial monitoring. Switch to Block after
   validating no false positives.
-- Check `README_aws-waf-deployment.md` (auto-generated) for rule-specific notes,
-  WCU summary, and non-convertible items.
+- To protect a distribution, put the WebACL ARN into `web_acl_id` in the `module` block of the domain's `main.tf`.
+  The report has commands for this. `aws wafv2 associate-web-acl` does not support CloudFront.
+- The report lists the rules that were converted only in part or not at all. Read
+  [Partly converted rules](./limitations.md#partly-converted-rules) before you deploy.
 
 ---
 
@@ -49,10 +61,7 @@ managed rule groups. CloudFormation handles resource ordering automatically.
 
 ```
 cloudflare-to-aws-cdn/
-├── dns_manifest.yaml                # Parsed DNS records
-├── domain_scope.json                # Validated domain settings
-├── conversion_report.md             # Non-convertible rules + warnings
-├── ir/                              # Intermediate representation (debug only)
+├── ir/                              # Intermediate files (debug only)
 │   ├── accumulator/                 # Per-domain IR before finalization
 │   ├── final/                       # Sorted, deduplicated IR
 │   └── validation/                  # V1, V2, V3 validator reports
@@ -154,8 +163,8 @@ After verifying each CloudFront distribution is working:
 
 ### CDN notes
 
-- **Review `conversion_report.md`** before deploying. It lists all rules that
-  could not be converted and may need manual attention.
+- **Review `migration-report.html`** before deploying. It lists everything that
+  was not converted or behaves differently.
 - **The `ir/` directory is for debugging only.** You don't need it for
   deployment. It contains the intermediate representation and validation
   reports used during conversion.

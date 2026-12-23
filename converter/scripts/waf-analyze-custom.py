@@ -16,7 +16,8 @@ import json, sys, os, glob, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from waf_expr_parser import parse, extract_ip_sets, ParseError
 from waf_common import (NON_CONVERTIBLE_FIELDS, NON_CONVERTIBLE_AWS_EQUIV,
-                        classify_convertibility, extract_host_scope, load_backup_json,
+                        classify_convertibility, unsupported_terms, reject_unsupported,
+                        load_url_normalization, load_backup_json,
                         backup_rules)
 
 # Cloudflare custom-rule actions this pipeline knows how to map. An action
@@ -97,6 +98,9 @@ def main():
         "http_request_firewall_managed": False,
     }
 
+    url_normalization, _ = load_url_normalization(
+        find_file(config_path, "URL-Normalization.txt"))
+
     # Track skip rules for scope_down
     skip_all_remaining_seen = False
 
@@ -115,10 +119,14 @@ def main():
 
         entry = {
             "position": i + 1,
+            "id": f"c{i + 1}",
             "name": description,
             "action": action,
             "expression": expression,
             "convertibility": "yes",
+            # Skip rules never get a scope-down; others do once a skip rule was seen.
+            "scope_down": {"skip_all_remaining_custom_rules":
+                           action != "skip" and skip_all_remaining_seen},
         }
 
         # Unmappable action → non-convertible (don't let it reach the generator,
@@ -127,7 +135,7 @@ def main():
             entry["convertibility"] = "no"
             entry["non_convertible_reason"] = f"Unsupported action: {action}"
             non_convertible_notes.append({
-                "rule": description, "field": f"action:{action}",
+                "rule": description, "rule_id": entry["id"], "field": f"action:{action}",
                 "reason": f"Unsupported Cloudflare custom-rule action: {action}",
                 "aws_equivalent": "No direct equivalent",
                 "manual_action": "Recreate this rule manually in AWS WAF",
@@ -145,7 +153,7 @@ def main():
             entry["parse_error"] = str(e)
             entry["non_convertible_reason"] = f"Expression parse error: {e}"
             non_convertible_notes.append({
-                "rule": description, "field": "expression",
+                "rule": description, "rule_id": entry["id"], "field": "expression",
                 "reason": f"Parse error: {e}",
                 "aws_equivalent": "Manual conversion required",
                 "manual_action": "Manually create AWS WAF rule",
@@ -153,15 +161,26 @@ def main():
             rules.append(entry)
             continue
 
+        # A term this converter does not support → the whole rule is left out
+        unsupported, term_notes = unsupported_terms(cond, url_normalization)
+        if unsupported:
+            reject_unsupported(entry, unsupported, non_convertible_notes)
+            rules.append(entry)
+            continue
+        if term_notes:
+            entry["conversion_notes"] = term_notes
+
         # Convertibility
         conv, pruned, nc_fields = classify_convertibility(cond)
+        if pruned is None:
+            conv = "no"  # every term was pruned: nothing left to generate
         entry["convertibility"] = conv
         if conv == "partial":
             entry["convertible_conditions"] = pruned
             entry["non_convertible_reason"] = ", ".join(nc_fields)
             for f in nc_fields:
                 non_convertible_notes.append({
-                    "rule": description, "field": f,
+                    "rule": description, "rule_id": entry["id"], "field": f,
                     "reason": f"Non-convertible field: {f}",
                     "aws_equivalent": NON_CONVERTIBLE_AWS_EQUIV.get(f, "No direct equivalent"),
                     "manual_action": f"Configure AWS equivalent for {f}",
@@ -170,7 +189,7 @@ def main():
             entry["non_convertible_reason"] = ", ".join(nc_fields)
             for f in nc_fields:
                 non_convertible_notes.append({
-                    "rule": description, "field": f,
+                    "rule": description, "rule_id": entry["id"], "field": f,
                     "reason": f"Non-convertible field: {f}",
                     "aws_equivalent": NON_CONVERTIBLE_AWS_EQUIV.get(f, "No direct equivalent"),
                     "manual_action": f"Configure AWS equivalent for {f}",
@@ -183,15 +202,13 @@ def main():
             if ip_sets:
                 entry["ip_sets"] = ip_sets
 
-        # Extract host scope
-        effective_cond = cond if conv != "partial" else entry.get("convertible_conditions", cond)
-        entry["host_scope"] = extract_host_scope(effective_cond)
-
         # Skip action handling
         if action == "skip":
             ap = raw.get("action_parameters", {})
             entry["action_parameters"] = ap
             labels = derive_skip_labels(ap)
+            if conv == "no":
+                labels = []  # no AWS rule will be there to add them
             entry["labels"] = labels
             if "skip:all_remaining_custom_rules" in labels:
                 skip_labels_present["all_remaining_custom_rules"] = True
@@ -206,12 +223,6 @@ def main():
             entry["aws_action"] = "challenge"
         elif action == "interactive_challenge":
             entry["aws_action"] = "captcha"
-
-        # Scope-down: skip rules never have scope-down; others get it if a skip rule was seen
-        if action == "skip":
-            entry["scope_down"] = {"skip_all_remaining_custom_rules": False}
-        else:
-            entry["scope_down"] = {"skip_all_remaining_custom_rules": skip_all_remaining_seen}
 
         rules.append(entry)
 

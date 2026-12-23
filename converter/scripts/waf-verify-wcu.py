@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """waf-verify-wcu.py — Reconcile rule-group Capacity against AWS CheckCapacity.
 
-The pipeline generates the CloudFormation using a LOCAL WCU calculator that is
-proven exact against CheckCapacity. This script is an OPTIONAL pre-deploy safety
+The pipeline generates the CloudFormation using a LOCAL WCU calculator. This script is an OPTIONAL pre-deploy safety
 net: given an AWS profile, it asks AWS for the authoritative WCU of every
 referenced rule group and, if the declared `Capacity` differs, rewrites ONLY
 that integer field. It NEVER touches a rule's `Rules`/`Statement` — a hash guard
@@ -113,6 +112,8 @@ def _substitute_refs(rules, ipset_arn, regex_arn):
             if "Fn::GetAtt" in o:
                 lid = o["Fn::GetAtt"][0].lower()
                 return regex_arn if "regex" in lid else ipset_arn
+            if "Fn::ImportValue" in o:  # split layout: IP sets live in another stack
+                return ipset_arn
             if "Fn::Sub" in o:
                 # Account segment is a non-numeric placeholder on purpose: a label
                 # match's WCU is 1 regardless of the key, and CheckCapacity accepts
@@ -242,8 +243,7 @@ def main():
     if not profile:
         _fail("No AWS profile given. Re-run with --profile <name> (an AWS profile "
               "is required to reach CheckCapacity). Without it, deploy on the local "
-              "WCU numbers — they are calculator-exact; a rule group's Capacity can "
-              "only ever be slightly high, which still deploys.",
+              "WCU numbers.",
               action="FIX",
               command=f"python3 waf-verify-wcu.py {output_dir} --profile <your-profile>")
 
@@ -290,7 +290,9 @@ def main():
 
             if actual > RULE_GROUP_WCU_CAP:
                 over_cap.append((name, actual))
-            if actual != declared:
+            # The generator may declare 1 more than AWS computes (see
+            # rule_group_capacity): AWS's own answer varies by 1. Leave that.
+            if actual > declared or declared - actual > 1:
                 props["Capacity"] = actual          # ← the ONLY mutation
                 assert _rules_hash(props["Rules"]) == before, \
                     f"Rules changed while reconciling {name} — aborting (bug guard)"
@@ -346,7 +348,7 @@ def main():
               "WCU (only the Capacity integer changed; rule logic untouched). "
               "Re-deploy the updated template(s).")
     else:
-        print("NOTE: All rule-group Capacity values already match AWS. Safe to deploy.")
+        print("NOTE: No rule-group Capacity value is too low. Safe to deploy.")
 
 
 if __name__ == "__main__":

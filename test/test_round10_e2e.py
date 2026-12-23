@@ -207,7 +207,7 @@ def _write_min_validatejs_fixture(cdn, warnings, completeness="COMPLETE_EXACT"):
     with open(os.path.join(fn_dir, f"{san}_viewer_request.js"), "w") as f:
         f.write("async function handler(event) {\n  var request = event.request;\n"
                 "  return request;\n}\n")
-    with open(os.path.join(cdn, "cdn_summary.json"), "w") as f:
+    with open(os.path.join(cdn, "ir", "cdn_summary.json"), "w") as f:
         json.dump({"domains": 1, "total_policies": 0, "non_convertible_items": 0,
                    "completeness": completeness,
                    # fixed ignored-feature breakdown so the RESULT surfacing is deterministic (Block 3):
@@ -458,9 +458,9 @@ def assert_artifacts(cdn):
     check("P1: /files/* is an ordered cache behavior", len(files_beh) == 1,
           f"path patterns: {[b['path_pattern'] for b in a_ir['cache_behaviors']]}")
     if files_beh:
-        # finalize dedups cache_policy into shared/dedup_manifest.json and
+        # finalize dedups cache_policy into ir/dedup_manifest.json and
         # replaces it with a cache_policy_id reference, so read the TTL via that.
-        manifest = json.load(open(os.path.join(cdn, "shared", "dedup_manifest.json")))
+        manifest = json.load(open(os.path.join(cdn, "ir", "dedup_manifest.json")))
         pid = files_beh[0].get("cache_policy_id")
         ttl = (manifest["policies"].get(pid, {})
                .get("config", {}).get("ttl", {}))
@@ -637,7 +637,7 @@ def _find_vr_js(cdn, san):
     if os.path.exists(p):
         return _read(p)
     # shared: resolve via manifest
-    manifest_path = os.path.join(cdn, "cff_dedup_manifest.json")
+    manifest_path = os.path.join(cdn, "ir", "cff_dedup_manifest.json")
     if os.path.exists(manifest_path):
         manifest = json.load(open(manifest_path))
         cfg = manifest.get("domain_config", {}).get(san, {})

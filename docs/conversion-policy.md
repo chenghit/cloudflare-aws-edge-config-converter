@@ -50,7 +50,7 @@ only: "is this on the convertible list, and does it render provably-correct outp
 
 Process **STATUS reflects whether the run completed and the artifact is deployable, not how much
 converted.** A completed run with expected `LOSSY`/`NON_CONVERTIBLE` items is still `STATUS: OK` — NC is the
-normal result of a migration, aggregated in `conversion_report.md`, not a failure. The existing status
+normal result of a migration, aggregated in `migration-report.html`, not a failure. The existing status
 tokens keep their current meaning and exit codes (`_STATUS_EXIT`):
 
 - `OK` (exit 0): run completed; artifact deployable.
@@ -106,7 +106,7 @@ Conditions and dynamic values convert **only** when built entirely from this whi
     them from `CloudFront-Viewer-Country` via a **versioned, tested** country→continent / country→EU KVS
     table, seeded into the store. Outcome is `EXACT` *with a geo-source caveat*: given the CloudFront
     country code the derived mapping is deterministic and exact, but Cloudflare-vs-CloudFront geo-provider
-    differences in the country itself remain reported in `conversion_report.md` (the same caveat applies to
+    differences in the country itself remain reported in `migration-report.html` (the same caveat applies to
     every native geo field, not just the derived ones). **Exception:** `continent == "T1"` (Cloudflare's Tor
     pseudo-continent), or a set containing `"T1"`, is `NON_CONVERTIBLE` — CloudFront has no Tor equivalent,
     so it cannot be derived from country. Kept because EU/continent compliance targeting is a real customer
@@ -197,7 +197,7 @@ Decisions that narrow the current implementation. These are the deltas from what
   construct (that is a processor NC decision made earlier).
 - **Status is orthogonal to completeness.** NC/LOSSY never change process STATUS; they set the report's
   completeness field (`COMPLETE_EXACT` / `PARTIAL_WITH_NC`) and are listed with reasons in
-  `conversion_report.md`. Nothing is dropped without a record.
+  `migration-report.html`. Nothing is dropped without a record.
 - **Geo forwarding is a hard contract, not best-effort.** A converted geo condition
   (`country`/`city`/region/`postal_code`/`timezone`/`continent`/`is_eu`) requires all of: the needed
   `CloudFront-Viewer-*` / `CloudFront-Is-*-Viewer` header forwarded via the behavior's **origin request

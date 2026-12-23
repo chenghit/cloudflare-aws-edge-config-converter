@@ -1,8 +1,5 @@
 # Cloudflare to AWS Edge Migration Tool | [中文](./README_CN.md)
 
-> [!NOTE]
-> **This project is archived and no longer maintained.** The code stays here as-is. Cloudflare, CloudFront and AWS WAF keep changing, so review anything it generates before you deploy it. If you're migrating by hand, [`waf-design.md`](converter/references/waf-design.md) and [`cdn-design.md`](converter/references/cdn-design.md) still explain how Cloudflare rules map to AWS.
-
 **Automatically convert Cloudflare configurations to AWS edge service configurations through AI conversation**
 
 This tool reads a Cloudflare configuration backup (produced by the bundled backup script in `backup/`) and generates ready-to-deploy AWS WAF (CloudFormation) and CloudFront (Terraform) configurations — including cache policies, CloudFront Functions, Lambda@Edge, and KVS data.
@@ -39,7 +36,7 @@ Convert CDN configuration in /path/to/cloudflare-backup to CloudFront Terraform
 Convert all Cloudflare configuration in /path/to/cloudflare-backup to AWS
 ```
 
-Once the conversion finishes, each pipeline writes a report — `conversion_report.md` for CDN and `README_aws-waf-deployment.md` for WAF — with every deploy step, quota concern, and manual action. You can then ask the agent to deploy for you, e.g.:
+When the conversion finishes, open `migration-report.html` in the output folder. It covers WAF and CDN on one page: what was converted, what needs your attention, and every deployment step. You can then ask the agent to deploy for you, e.g.:
 
 ```
 Read the conversion report and deploy it to AWS for me.
@@ -77,7 +74,7 @@ For testing without your own config, use `examples/cloudflare-configs/`.
 | Custom Error Rules | CloudFront custom error responses | CDN |
 | Cloud Connector Rules | Independent cache behaviors with separate origins | CDN |
 
-Not all Cloudflare features have CloudFront equivalents. Non-convertible items are recorded in `conversion_report.md` for manual review — never silently dropped. See [Limitations and Caveats](./docs/limitations.md) for the complete list.
+Not all Cloudflare features have CloudFront equivalents. `migration-report.html` lists everything that was not converted. A WAF rule that uses a field AWS cannot match is converted without that condition, so it can match more or fewer requests than before. Read [Partly converted rules](./docs/limitations.md#partly-converted-rules) before you deploy, and [Limitations and Caveats](./docs/limitations.md) for the complete list.
 
 ## How It Works
 
@@ -85,11 +82,11 @@ Your AI agent reads `converter/SKILL.md` and acts as an orchestrator that runs d
 
 **WAF pipeline** (all Python, zero LLM): analyze IP lists → analyze custom rules → analyze rate limits → merge → validate → generate CloudFormation (**rule-group overflow packer keeps each WebACL under AWS's hard caps**)
 
-The WAF pipeline generates 2 WebACLs (website + api). A rule-group overflow packer keeps each WebACL under AWS's hard per-WebACL caps — 10 rate-based rules and 50 reference statements — by offloading overflow into referenced rule groups (which don't count against those caps). So exceeding 50 references no longer forces a per-host split. `--force-split` (one WebACL per proxied domain, with host conditions stripped) remains available if you want it for other reasons. Each WebACL includes search engine labeling (Googlebot/Bingbot/YandexBot), Anti-DDoS with search engine exclusion, and an always-on challenge rule (Count mode — user activates after review). A config is only undeployable if a WebACL's WCU exceeds the 5000 hard cap or a single rule is too complex to fit one rule group; the tool then reports `STATUS: BLOCKED` (template still written for inspection).
+The WAF pipeline generates 2 WebACLs (website + api). A rule-group overflow packer keeps each WebACL under AWS's hard per-WebACL caps — 10 rate-based rules and 50 reference statements — by offloading overflow into referenced rule groups (which don't count against those caps). So exceeding 50 references no longer forces a per-host split. `--force-split` (one WebACL per proxied domain) remains available if you want it for other reasons. Each WebACL includes search engine labeling (Googlebot/Bingbot/YandexBot), Anti-DDoS with search engine exclusion, and an always-on challenge rule (Count mode — user activates after review). A config is only undeployable if a WebACL's WCU exceeds the 5000 hard cap or a single rule is too complex to fit one rule group; the tool then reports `STATUS: BLOCKED` (template still written for inspection).
 
 **CDN pipeline** (0 LLM stages + 10 Python scripts): **parse DNS + generate scope (Python)** → **preprocess rules (Python)** → **validate IR (Python)** → **finalize + dedup (Python)** → **validate final IR (Python)** → **generate shared policies (Python)** → **generate per-domain Terraform scaffold (Python)** → **generate per-domain test scripts (Python)** → **generate per-domain JS (Python)** → **validate JS (Python)**
 
-All CDN stages are deterministic Python scripts. No LLM subagents. No user interaction during conversion — Stage 1 parses DNS and generates `domain_scope.json` automatically. Certificate ARNs are filled at deploy time by the generated `resolve-certs.py` (ACM SAN-coverage match), not guessed by a Terraform data source. The entire tool (WAF + CDN) is zero LLM.
+All CDN stages are deterministic Python scripts. No LLM subagents. No user interaction during conversion — Stage 1 parses DNS and generates the domain list automatically. Certificate ARNs are filled at deploy time by the generated `resolve-certs.py` (ACM SAN-coverage match), not guessed by a Terraform data source. The entire tool (WAF + CDN) is zero LLM.
 
 ```mermaid
 flowchart TD
@@ -125,10 +122,7 @@ flowchart TD
 
 ```
 cloudflare-to-aws-cdn/
-├── dns_manifest.yaml
-├── domain_scope.json
-├── conversion_report.md             # Non-convertible rules + warnings
-├── ir/                              # Intermediate representation (debug only)
+├── ir/                              # Intermediate files (debug only)
 │   ├── accumulator/
 │   ├── final/
 │   └── validation/
@@ -221,7 +215,7 @@ Each distribution reads its ARN from a `cert_arn_<san>` Terraform variable. The 
 
 - **Reference statements per WebACL**: 50 (**hard limit**, cannot be increased — IP-set + regex-set + rule-group + managed-rule-group references all count)
 - **Rate-based rules per WebACL**: 10 (**hard limit**)
-- **WCU per WebACL**: 5000 (**hard limit**; over 1500 = extra charges)
+- **WCU per WebACL**: 5000 (**hard limit**; over 1500 costs extra until January 31, 2027; after that, over 2500 needs a limit increase)
 - **IP sets per account per region**: 100 (soft limit, can request increase via support case)
 - **WebACLs per account per region**: 100 (soft limit)
 
