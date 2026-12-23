@@ -8,8 +8,8 @@
 
 **Solution**:
 1. Check the `---RESULT---` block in the output. It contains the `STATUS`, `ACTION`, and `CONTEXT` fields
-2. `STATUS: FATAL` means the error is unrecoverable. Check `CONTEXT` for the root cause
-3. `STATUS: ERROR` with `ACTION: FIX` means user action is needed (e.g., a missing input file)
+2. `STATUS: FATAL` or `STATUS: ERROR` means the step stopped. `CONTEXT` has the cause
+3. `ACTION: FIX` means you have to fix something before you run it again (e.g., a missing input file)
 4. If the orchestrator gets confused, restart your agent in a new session
 
 ## Agent Not Recognizing the Request
@@ -36,12 +36,12 @@
 
 ## Context Confusion
 
-**Problem**: AI mixes different projects or different rule types
+**Problem**: AI mixes different projects
 
 **Solution**:
 1. Stop the current conversation immediately
 2. Start a new conversation
-3. Convert only one type of rule for one project at a time
+3. Convert only one project per conversation
 
 ## CDN Python Script Errors
 
@@ -85,57 +85,25 @@
 
 ## Lambda@Edge Function Cannot Be Deleted During Destroy
 
+The tool generates no Lambda@Edge functions. This applies only if you added one by hand, for example the default caching function from the report.
+
 **Problem**: `terraform destroy` fails with `InvalidParameterValueException: Lambda was unable to delete ... because it is a replicated function`
 
-**Cause**: When a CloudFront distribution is deleted, Lambda@Edge replicas at edge locations are cleaned up asynchronously by AWS. Until all replicas are gone, the Lambda function itself cannot be deleted. This typically takes 30–60 minutes but can occasionally take several hours.
+**Cause**: When you delete the distribution or remove the function from it, AWS deletes the replicas at the edge locations in the background. The function can only be deleted after that. It usually takes a few hours. AWS has no documented way to check the progress.
 
-**Solution**:
+**Solution**: Wait a few hours, then run `terraform destroy` again. If you don't want to wait, take the function out of the Terraform state and destroy the rest:
 
-1. **Wait and retry** (recommended): Wait 30–60 minutes, then re-run `terraform destroy`. The replicas will eventually be cleaned up automatically.
+```bash
+cd cloudflare-to-aws-cdn/terraform/domains/<sanitized_domain>
+terraform state rm 'aws_lambda_function.<resource_name>'
+terraform destroy
+```
 
-2. **Remove from state and clean up later**: If you don't want to wait:
-   ```bash
-   cd cloudflare-to-aws-cdn/terraform/domains/<sanitized_domain>
+AWS removes only the replicas. The function itself stays in `us-east-1` until you delete it:
 
-   # List remaining resources
-   terraform state list
-
-   # Remove Lambda functions from state (they'll be cleaned up by AWS automatically)
-   terraform state rm 'aws_lambda_function.<resource_name>'
-
-   # Destroy remaining resources
-   terraform destroy -auto-approve
-   ```
-   The Lambda function will be automatically deleted by AWS once all replicas are cleaned up (no manual action needed).
-
-3. **Check replica status**: You can monitor whether replicas still exist:
-   ```bash
-   aws lambda list-versions-by-function --function-name cfcdn-<sanitized_domain>-origin-response --query 'Versions[?Version!=`$LATEST`].[Version,State]'
-   ```
-
-**Note**: This is an AWS-side limitation, not a Terraform or tool bug. The same issue occurs with manual deletion via the AWS Console or CLI.
-
-## Lambda@Edge IAM Role Not Destroyed
-
-**Problem**: `terraform apply` fails with `EntityAlreadyExists: Role with name cfcdn-<domain>-lambda-edge already exists` after a previous `terraform destroy`
-
-**Cause**: Lambda@Edge functions are replicated to CloudFront edge locations. When you destroy a distribution, AWS asynchronously cleans up these replicas. This can take several hours. The IAM role cannot be deleted while replicas still reference it, so `terraform destroy` may fail to delete the role (silently or with a timeout error).
-
-**Solution**:
-1. Import the existing role into Terraform state:
-   ```bash
-   cd cloudflare-to-aws-cdn/terraform/domains/<sanitized_domain>
-   terraform import aws_iam_role.<sanitized_domain>_lambda_edge cfcdn-<sanitized_domain>-lambda-edge
-   ```
-   Where `<sanitized_domain>` is the directory name under `domains/` (dots and hyphens replaced with underscores, e.g., `ext_c_letsmakeit_link` for `ext.c.letsmakeit.link`).
-   Then re-run `terraform apply`.
-2. Or wait a few hours for replicas to be cleaned up, then manually delete:
-   ```bash
-   aws iam detach-role-policy --role-name cfcdn-<sanitized_domain>-lambda-edge --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-   aws iam delete-role --role-name cfcdn-<sanitized_domain>-lambda-edge
-   ```
-   Then re-run `terraform apply`.
-
+```bash
+aws lambda delete-function --function-name <function_name> --region us-east-1
+```
 
 ## A WAF Rule Matches More or Fewer Requests Than on Cloudflare
 
@@ -184,7 +152,7 @@
 
 **Problem**: `aws cloudformation delete-stack` fails with `DELETE_FAILED` status. One or more WebACL or IP set resources fail to delete with `ThrottlingException`.
 
-**Cause**: WAFv2 API write operations (including `DeleteWebACL`, `DeleteIPSet`) are limited to **1 request per second** per account per region. This is a fixed limit that cannot be increased. CloudFormation deletes resources in parallel, which can exceed this limit when the stack contains many WAFv2 resources (e.g., 50+ WebACLs).
+**Cause**: WAFv2 API write operations (including `DeleteWebACL`, `DeleteIPSet`) are limited to **1 request per second** per account per region. This is a fixed limit that cannot be increased. The template chains the resources of each type with `DependsOn`, so CloudFormation handles them one at a time. Templates from older versions of this tool have no such chain. Other tools that call the WAF API in the same account can also use up the limit.
 
 **Solution**: Retry the delete. The second attempt only needs to delete the 1-2 remaining resources, which won't trigger throttling:
 
@@ -194,10 +162,10 @@ aws cloudformation delete-stack \
   --region us-east-1
 ```
 
-If the stack is stuck in `ROLLBACK_FAILED` (from a failed create), delete with `--retain-resources` for the stuck resources, then manually delete them:
+If the stack is in `ROLLBACK_FAILED` (from a failed create), run the same command. If it then ends in `DELETE_FAILED` again and a retry does not help, skip the stuck resources and delete them yourself. `--retain-resources` works only for a stack in `DELETE_FAILED`:
 
 ```bash
-# First, delete the stack and retain stuck resources
+# Delete the stack and retain the stuck resources
 aws cloudformation delete-stack \
   --stack-name cloudflare-waf-migration \
   --retain-resources StuckResource1 StuckResource2 \
@@ -215,7 +183,7 @@ aws cloudformation delete-stack \
 **When you will see BLOCKED** (the common cases):
 
 1. **A WebACL's WCU exceeds the 5000 hard cap.** WCU is the sum of every rule's cost (counted per statement, see the WCU caps in [limitations](./limitations.md)) plus each referenced rule group's capacity. Moving rules into rule groups can't reduce it. The rules themselves cost too much.
-   - **Fix**: simplify the offending WebACL's source Cloudflare rules, then re-run. Use fewer `contains`/regex byte matches, text transformations and regex-pattern-set references. Or move some hosts to a separate deployment with `--force-split`.
+   - **Fix**: simplify the offending WebACL's source Cloudflare rules, then re-run. Use fewer `contains`/regex byte matches, text transformations and regex-pattern-set references. Or use `--force-split`. Each WebACL then holds only the rules that apply to its domain.
 
 2. **A single rule is too complex to fit one rule group** (a lone rule whose own references/WCU exceed a rule group's limits, so it can't be offloaded).
    - **Fix**: split that one rule in Cloudflare (e.g. break a giant OR of IP lists into several rules), then re-run.

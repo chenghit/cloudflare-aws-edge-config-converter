@@ -243,9 +243,9 @@ def _resources(cdn):
                 "a rule without a path condition.")]
     profiles = {}
     for host, r in cdn["functions"].get("resources_per_domain", {}).items():
-        profiles.setdefault((r["viewer_request"], r["viewer_response"], r["kvs"], r["lambda_edge"]), []).append(host)
+        profiles.setdefault((r["viewer_request"], r["viewer_response"], r["kvs"]), []).append(host)
     if profiles:
-        out.append(long_table(["Domains", "Viewer request function", "Viewer response function", "KeyValueStore", "Lambda@Edge"],
+        out.append(long_table(["Domains", "Viewer request function", "Viewer response function", "KeyValueStore"],
                               [[names(hosts), *map(Data, key)] for key, hosts in
                                sorted(profiles.items(), key=lambda x: -len(x[1]))], "combinations"))
     shared = [[Mono(pid), v["type"].replace("_", " "), v["count"], Data(v.get("sample_hostname", ""))]

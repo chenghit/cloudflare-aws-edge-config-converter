@@ -25,9 +25,6 @@
 1. **Don't Mix Projects in One Conversation**
    - Mixing them causes context confusion and hallucination
 
-2. **Don't Mix Rule Types in One Conversation**
-   - Each pipeline (WAF vs CDN) has its own set of scripts. Both can run in one session since all scripts are deterministic Python.
-
-3. **Don't Use Vague Descriptions**
+2. **Don't Use Vague Descriptions**
    - ❌ "Help me convert Cloudflare configuration"
    - ✅ "Convert Cloudflare security rules to AWS WAF configuration"

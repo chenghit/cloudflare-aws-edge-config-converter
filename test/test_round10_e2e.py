@@ -570,8 +570,7 @@ def assert_cff_scope():
     def _mk(behs):
         return {"metadata": {"sanitized_name": "z", "hostname": "z.example.com",
                              "apex_domain": "example.com", "cert_domain": "*.example.com",
-                             "custom_error_responses": [], "kvs_requirements": {},
-                             "lambda_edge": {}},
+                             "custom_error_responses": [], "kvs_requirements": {}},
                 "cache_behaviors": behs}
     def _beh(pp, vr_ops):
         return {"path_pattern": pp, "precedence": 1,

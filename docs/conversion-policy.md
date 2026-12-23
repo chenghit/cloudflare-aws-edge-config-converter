@@ -1,10 +1,7 @@
 # CDN Conversion Policy — Exact / Lossy / Non-Convertible Decision Rules
 
-> Status: draft for review. Updated 2026-08-12 after verifying the reviewer's findings against the code,
-> AWS documentation (CloudFront header inventory, Response Headers Policy CORS behavior), and the WHATWG
-> Fetch/CORS standard. This is the authoritative conversion boundary for the CDN pipeline. After approval,
-> [limitations.md](./limitations.md) will point here for the Exact/Lossy/NC rules, and a Chinese mirror
-> (`conversion-policy_CN.md`) will follow.
+> Status: in force. Last updated 2026-12-23. This is the authoritative conversion boundary for the CDN
+> pipeline. [limitations.md](./limitations.md) has the user-facing summary.
 
 ## Purpose
 
@@ -55,8 +52,11 @@ tokens keep their current meaning and exit codes (`_STATUS_EXIT`):
 
 - `OK` (exit 0): run completed; artifact deployable.
 - `BLOCKED` (exit 0): valid but undeployable as-is (a hard quota / WCU cap).
-- `PARTIAL` (exit 3): **some domains failed to process** (an execution problem). NC does **not** trigger this.
-- `FATAL` (exit 2): an internal ledger-integrity breach (a converter bug).
+- `PARTIAL` (exit 3; exit 1 from `cdn-preprocess.py`): **some domains failed to process** (an execution
+  problem). NC does **not** trigger this.
+- `ERROR` (exit 1): a validator found a defect in the generated files.
+- `FATAL` (exit 2): the step can't continue: missing or unreadable input, or an internal ledger-integrity
+  breach (a converter bug).
 
 Conversion **completeness** is a *separate* field in the report, independent of process STATUS:
 `COMPLETE_EXACT` (every outcome EXACT) vs `PARTIAL_WITH_NC` (some LOSSY/NC). A normal migration with
@@ -65,7 +65,8 @@ NC flip STATUS to PARTIAL, which collides with PARTIAL's existing exit-3 "domain
 
 ## What the pipeline reads
 
-The CDN pipeline reads exactly these Cloudflare rule exports. **Any other file in a backup is not read and
+The CDN pipeline reads `DNS.txt`, the account-level IP lists and bulk redirect lists, and exactly these
+Cloudflare rule exports. **Any other file in a backup is not read and
 therefore not converted** (it appears in the ignored-feature report, and the "Explicitly not converted"
 list below explains why):
 
@@ -78,18 +79,19 @@ Connector Rules.
 | Rule family | Converts (`EXACT`, unless noted) | Non-convertible |
 |---|---|---|
 | **Redirect Rules** | CFF viewer-request. Target + condition built from the core allowlist below. | Target/condition using a non-core function, field, or operator. |
+| **Bulk Redirects** | CFF viewer-request + KVS. Each list item becomes a KVS entry. | Any item option other than `source_url`, `target_url`, `status_code`, `preserve_query_string` and `include_subdomains`. |
 | **URL Rewrite Rules** | CFF viewer-request. `concat` / `regex_replace` / `wildcard_replace` on `uri.path` / `full_uri` are core. | Non-core function or scope. |
-| **Configuration Rules** | Only the two settings the processor maps: viewer protocol policy (from the `ssl` mode) and minimum TLS version (`min_tls_version`). | Everything else: `always_use_https`, HTTP-version toggles, `email_obfuscation`, `browser_check`, `rocket_loader`, `mirage`, `polish`, `hotlink_protection`, `security_level`, `opportunistic_encryption`, `server_side_excludes`, `minify`, etc. |
+| **Configuration Rules** | Only the two settings the processor maps: viewer protocol policy (from the `ssl` mode) and minimum TLS version (`min_tls_version`). Every minimum TLS value becomes `TLSv1.2_2021` by design. It counts as `EXACT`, but any other source value than 1.2 gets a warning: 1.0 and 1.1 are raised, 1.3 is lowered. | Everything else: `always_use_https`, HTTP-version toggles, `email_obfuscation`, `browser_check`, `rocket_loader`, `mirage`, `polish`, `hotlink_protection`, `security_level`, `opportunistic_encryption`, `server_side_excludes`, `minify`, etc. |
 | **Origin Rules** | CFF `updateRequestOrigin` with `host` / `host_header` / `port` / `sni` (protocol is inferred from the port, not a source override), or an independent cache behavior. An S3+OAC re-point is dropped as unnecessary. | Non-path scope, or an override CloudFront cannot represent. |
 | **Cache Rules** | Cache policy on a path-pattern behavior (TTL, cache key). Scope must reduce to a single CloudFront path pattern (`*` `?` only). Conditional "bypass cache" → forced-miss CFF (frozen scope, below). | Regex / multi-field / negated-path scope; `status_code_ttl`; `serve_stale`; `origin_error_page_passthru`; `cache_reserve`; `read_timeout`; respect-origin after a TTL override; `browser_ttl` reset; any `ip.src` condition. |
 | **Request Header Transform** | CFF viewer-request + ORP. `set` / `remove` of a writable header with a core-allowlist value. | `add` / append (both phases, see below); disallowed/read-only headers; dynamic value using a non-core function or field. |
-| **Response Header Transform** | Static security headers (HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Content-Security-Policy, X-XSS-Protection) via Response Headers Policy. CFF viewer-response `set`/`remove` is **`LOSSY`** (a viewer-response function does not run on origin 4xx/5xx, custom-error, or WAF-blocked responses). | `add` / append duplicate; CORS credentials + wildcard (decision #2); a header with no RHP field that is not exactly preservable (e.g. Permissions-Policy). |
-| **Custom Error Rules** | Native `custom_error_response` only: supported status codes (400, 403, 404, 405, 414, 416, 500–504) with `response_page_path` / response-code remap. | Inline body (decision #1); response-phase condition; dynamic headers/logic; unsupported status code. |
+| **Response Header Transform** | Static security headers (HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Content-Security-Policy, X-XSS-Protection) via Response Headers Policy. CFF viewer-response `set`/`remove` is **`LOSSY`** (a viewer-response function does not run on origin 4xx/5xx, custom-error, or WAF-blocked responses). | `add` / append duplicate; CORS credentials + wildcard (see [Scope-reset decisions](#scope-reset-decisions-2026-08-12)); a header with no RHP field that is not exactly preservable (e.g. Permissions-Policy). |
+| **Custom Error Rules** | Native `custom_error_response` only: supported status codes (400, 403, 404, 405, 414, 416, 500–504) with `response_page_path` / response-code remap. | Inline body (see [Scope-reset decisions](#scope-reset-decisions-2026-08-12)); response-phase condition; dynamic headers/logic; unsupported status code. |
 | **Compression Rules** | Cache policy `enable_gzip` / `enable_brotli`. | Scope CloudFront cannot express; any `ip.src` condition. |
 | **Managed Transforms** | Only `True-Client-IP` and explicitly supported security headers. | Every other managed transform (Cloudflare-specific). |
 | **Cloud Connector Rules** | An independent behavior selected by path pattern. | Any non-path condition (behaviors select on path only). |
 
-## The core expression whitelist
+## The core expression allowlist
 
 Conditions and dynamic values convert **only** when built entirely from this allowlist. Anything else is
 `NON_CONVERTIBLE`.
@@ -176,7 +178,7 @@ by the pipeline (they appear in the ignored-feature report); a few are read but 
 
 ## Scope-reset decisions (2026-08-12)
 
-Decisions that narrow the current implementation. These are the deltas from what the code does today:
+Decisions of 2026-08-12 that narrowed the conversion scope. The code follows them:
 
 | Item | Decision |
 |---|---|
@@ -205,9 +207,8 @@ Decisions that narrow the current implementation. These are the deltas from what
   If any of those is missing, that is a converter bug or a deploy blocker, never a runtime best-effort
   fallback. Forwarding is bounded by the ORP header quota (a soft per-policy limit, ~10 CloudFront headers):
   a domain whose rules need more native headers than the budget is a **surfaced quota/deploy concern**
-  (raise the quota, or reduce the fields), not a silent drop. The exact ORP strategy (a custom
-  allowlist vs a managed CloudFront-headers policy, and the managed policy's Host-forwarding tradeoff) is
-  settled in the code phase.
+  (raise the quota, or reduce the fields), not a silent drop. [limitations.md](./limitations.md)
+  describes how the tool chooses each behavior's ORP.
 
 ---
 

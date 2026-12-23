@@ -28,7 +28,7 @@ A template over 1 MB is split into `waf-cloudformation-ipsets.json` and one or m
 
 ### WAF deployment
 
-WAF uses CloudFormation. One command deploys everything:
+WAF uses CloudFormation. If the template is not split, one command deploys everything:
 
 ```bash
 cd cloudflare-to-aws-waf
@@ -37,6 +37,9 @@ aws cloudformation deploy \
   --stack-name cloudflare-waf-migration \
   --region us-east-1
 ```
+
+A template over 51 KB must go through S3. Add `--s3-bucket <your-bucket>` to the command. The report
+already includes it when you need it.
 
 The template contains all IP sets, two Web ACLs (website + API/file), and
 managed rule groups. CloudFormation creates the resources in the right order.
@@ -69,26 +72,45 @@ cloudflare-to-aws-cdn/
     ├── modules/
     │   └── cloudfront_distribution/ # Shared module (do not edit)
     ├── shared/
-    │   └── policies.tf              # Deduplicated CachePolicy, ORP, RHP resources + outputs
+    │   ├── policies.tf              # Deduplicated CachePolicy, ORP, RHP resources + outputs
+    │   ├── functions.tf             # Shared functions and shared KVS stores
+    │   ├── functions/               # Code of the shared functions
+    │   ├── kvs-data.json            # Shared KVS data (only if domains share a store)
+    │   └── seed-kvs.py              # Seeds the shared store (only if domains share a store)
     └── domains/
         └── <sanitized_hostname>/
             ├── main.tf              # Module call to cloudfront_distribution
             ├── outputs.tf           # distribution_id, domain_name, hosted_zone_id
             ├── functions.tf         # aws_cloudfront_function resources
-            ├── kvs.tf              # KVS store (only if bulk redirects exist)
-            ├── kvs-data.json       # KVS seed data (only if bulk redirects exist)
-            ├── functions/
-            │   ├── <name>_viewer_request.js
-            │   └── <name>_viewer_response.js   # Only if response header ops exist
-            └── lambda/             # Only if a default-cache-TTL rule needs it
-                └── default_cache_origin_response.js
+            ├── kvs.tf               # KVS store (only if the domain has its own)
+            ├── kvs-data.json        # KVS seed data (only if the domain has its own store)
+            ├── seed-kvs.py          # Seeds the store (only if the domain has its own)
+            ├── test-cdn-rules.py    # Post-deployment tests
+            └── functions/           # Only functions that are not shared
+                ├── <name>_viewer_request.js
+                └── <name>_viewer_response.js   # Only if response header ops exist
 ```
+
+`resolve-certs.py` is in `terraform/`, next to `shared/` and `domains/`.
 
 ### CDN deployment order
 
 The CDN output uses independent Terraform root modules. **Deploy in this order:**
 
-#### Step 1: Deploy shared policies
+#### Step 1: Fill in the ACM certificates
+
+Every distribution needs an issued certificate in `us-east-1` that covers its domain:
+
+```bash
+cd cloudflare-to-aws-cdn/terraform
+./resolve-certs.py
+```
+
+The script finds a matching certificate for each domain and saves its ARN in the domain's
+`certs.auto.tfvars.json`. If a domain has no matching certificate, it stops and tells you what
+to create. It needs `boto3` and AWS credentials.
+
+#### Step 2: Deploy shared resources
 
 ```bash
 cd cloudflare-to-aws-cdn/terraform/shared
@@ -98,10 +120,11 @@ terraform apply
 ```
 
 This creates all deduplicated CloudFront cache policies, origin request policies,
-and response headers policies. Domain modules look up these policies by name
-using `data` sources, so they must exist before you deploy any domain.
+and response headers policies, plus the functions and KVS stores that several
+domains share. Domain modules look them up, so they must exist before you deploy
+any domain.
 
-#### Step 2: Deploy each domain
+#### Step 3: Deploy each domain
 
 Each domain is an independent root module. Deploy them in any order:
 
@@ -115,30 +138,30 @@ terraform apply
 Repeat for each domain. Deploying or changing one domain does not affect the
 others.
 
-The Lambda@Edge origin-response function (for the default cache-behavior TTL) is
-fully automated. The scaffold generates the IAM role, archive, Lambda function,
-and `qualified_arn` reference in `main.tf`, so you don't replace any ARN by hand.
-That is the only Lambda@Edge this tool emits. There is no origin-request
-function and no viewer-event Lambda@Edge. Viewer logic runs only in CloudFront
-Functions (CFF). A CFF over the 10 KB limit is reported as `SIZE_EXCEEDED`, and you
-simplify or split the Cloudflare rules. The tool never moves that logic to
-Lambda@Edge.
+The tool generates no Lambda@Edge functions. Cloudflare's default caching by file
+extension is not converted. If you need it, the report has an origin-response
+function that you can add by hand.
 
-#### Step 3: Seed KVS data (if any)
+#### Step 4: Seed KVS data (if any)
 
-If a domain has `kvs-data.json`, the KVS store is created by Terraform but the
-data must be seeded separately. Each domain with KVS has a generated
-`seed-kvs.py` script:
+Terraform creates the KVS stores, but the data must be seeded separately. Domains
+with identical KVS data share one store in `terraform/shared/`, and their own
+folders have no `seed-kvs.py`. Run every `seed-kvs*.py` that exists in `shared/`
+and in the domain folders:
 
 ```bash
-cd cloudflare-to-aws-cdn/terraform/domains/cdn_example_com
+cd cloudflare-to-aws-cdn/terraform/shared
+python3 seed-kvs.py
+
+cd ../domains/cdn_example_com
 python3 seed-kvs.py
 ```
 
-The script reads `kvs-data.json` and writes entries in batches of 50 via the
-`update-keys` API. Requires `boto3` (`pip install boto3`) and AWS credentials.
+Each script reads its `kvs-data*.json` and writes entries in batches of 50 via the
+`update-keys` API. Requires AWS credentials and `boto3` with
+the CRT extra (`pip install 'boto3[crt]'`). Plain `boto3` fails with a signing error.
 
-#### Step 4: Validate deployment
+#### Step 5: Validate deployment
 
 Each domain has a generated `test-cdn-rules.py` script for post-deployment
 validation. Run it against the CloudFront distribution domain:
@@ -152,7 +175,7 @@ The script tests redirects, error pages, bulk redirects, and response headers
 using curl. Items that require manual testing (IP-based rules, geo conditions,
 origin overrides) are listed as SKIP with instructions.
 
-#### Step 5: Update DNS
+#### Step 6: Update DNS
 
 After verifying each CloudFront distribution is working:
 
@@ -178,10 +201,7 @@ After verifying each CloudFront distribution is working:
   Lambda@Edge, because it handles viewer events only with CloudFront Functions.
   Simplify or split the Cloudflare rules for that host, or drop rules that can't
   fit.
-- **CloudFront KVS has a default quota of 50 stores per account.** If you have
-  more than 50 domains using bulk redirects, [request a quota increase](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)
+- **CloudFront KVS has a default quota of 200 stores per account.** Domains with
+  identical data share a store. If the report still warns about this quota,
+  [request a quota increase](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)
   before deploying.
-- **Lambda@Edge IAM roles may survive `terraform destroy`.** Edge replicas are
-  cleaned up asynchronously (can take hours). If you destroy and re-deploy,
-  you may need to `terraform import` the existing role. See
-  [Troubleshooting](./troubleshooting.md#lambda-at-edge-iam-role-not-destroyed).

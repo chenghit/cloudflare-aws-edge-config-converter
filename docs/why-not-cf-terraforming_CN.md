@@ -78,9 +78,9 @@ cf-terraforming 是为用 Terraform 管理 Cloudflare 设计的，不是为了�
 
 ## 数据格式依赖
 
-除了文件发现之外，转换 pipeline 中有多个 Python 脚本（CDN pipeline 的 Stage 3–7.6，以及 WAF IP 分析）负责解析和转换配置数据。这些脚本完全针对 CloudflareBackup 产生的数据结构设计，也就是 Cloudflare REST API 的原始 JSON 响应格式。字段名、嵌套结构、表达式语法、数组结构都直接遵循 Cloudflare API schema。
+除了文件发现之外，转换 pipeline 中有多个 Python 脚本（CDN 的 Stage 1 和 Stage 3，以及 WAF 的规则分析和数量核对）负责解析和转换配置数据。这些脚本完全针对 CloudflareBackup 产生的数据结构设计，也就是 Cloudflare REST API 的原始 JSON 响应格式。字段名、嵌套结构、表达式语法、数组结构都直接遵循 Cloudflare API schema。
 
-Pipeline 没有针对 cf-terraforming 的 HCL 输出、Terraform state 文件或任何其他备份格式做设计或测试。要支持别的输入格式，就得重写预处理脚本（`cdn-preprocess.py`、`waf-analyze-ip.py`）里的读取部分，也就是把 Cloudflare 原始数据解析成 pipeline 中间表示（IR）的那部分。操作 IR 的下游脚本不需要改动。
+Pipeline 没有针对 cf-terraforming 的 HCL 输出、Terraform state 文件或任何其他备份格式做设计或测试。要支持别的输入格式，就得重写相关脚本（`cdn-parse-dns.py`、`cdn-preprocess.py`、`waf-analyze-*.py`、`waf-count-validate.py`、`waf-split-by-host.py`）里的读取部分，也就是把 Cloudflare 原始数据解析成 pipeline 中间表示（IR）的那部分。操作 IR 的下游脚本不需要改动。
 
 ## 总结
 

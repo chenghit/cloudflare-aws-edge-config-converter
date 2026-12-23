@@ -77,7 +77,7 @@ If the user already has a backup output directory, skip straight to conversion. 
 
 | Component | Type | Description |
 |-----------|------|-------------|
-| `cdn-generate-js.py` | Python | IR → CloudFront Function JS + Lambda@Edge handlers (all domains) |
+| `cdn-generate-js.py` | Python | IR → CloudFront Function JS (all domains) |
 | `cdn-validate-js.py` | Python | Validates generated JS files (all domains) |
 
 **All CDN stages are deterministic Python scripts.** No LLM subagents are used.

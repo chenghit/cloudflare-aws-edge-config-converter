@@ -426,10 +426,6 @@ def make_empty_ir(domain_config):
             # path behavior from a case-INSENSITIVE Cloudflare wildcard — CloudFront
             # PathPattern is case-sensitive, so case variants won't match).
             "conversion_warnings": [],
-            "lambda_edge": {
-                "origin_request": None,
-                "origin_response": None,
-            },
         },
         "cache_behaviors": [],
         # Ordered log of NATIVE effects (TTL/cache-key/compression/caching-disabled/
@@ -827,10 +823,6 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
 
     # Process managed transforms
     _process_managed_transforms(ir, managed_transforms, default_beh)
-
-    # Process default cache behavior (Lambda@Edge origin-response)
-    if domain_config.get("apply_default_cache_behavior"):
-        _process_default_cache_behavior(ir, hostname, domain_config, origin_content, all_rules, apex)
 
     # Before replay: if a header name is handled by BOTH the RHP and the CFF, move
     # its RHP effects into the CFF so AWS's fixed RHP-then-CFF order can't reverse
@@ -2872,9 +2864,8 @@ def _mark_cache_non_convertible(ir, result, expr=None, source_kind="rule", sourc
 
     CloudFront cache settings attach to a path-matched cache behavior; a scope
     like ip.src.country, a multi-field AND, or a NOT has no single path pattern.
-    There is no working Lambda@Edge conditional-cache generator (the
-    origin_response template only emits error pages), so we surface the rule in
-    the conversion report instead of silently dropping it or mis-applying it
+    This tool generates no Lambda@Edge, so we surface the rule in the
+    conversion report instead of silently dropping it or mis-applying it
     site-wide.
 
     DEFERRED CHANNEL (next increment): still a DIRECT legacy-NC write — it does NOT yet
@@ -2919,77 +2910,6 @@ def _mark_status_code_ttl_non_convertible(ir, result, source_kind="rule", source
                    "(not exact, not 2xx). Handle per-status caching at the origin "
                    "via Cache-Control."),
     })
-
-
-def _process_default_cache_behavior(ir, hostname, domain_config, origin_content, all_rules, apex):
-    """Implement Cloudflare's implicit default cache behavior via Lambda@Edge origin-response.
-
-    Three paths based on how many extensions have custom TTLs:
-    - 0 custom TTL extensions → L@E with empty custom_ttl_map (uses default 7200s)
-    - ≤20 custom TTL extensions → individual cache behaviors per extension + L@E (empty map)
-    - >20 custom TTL extensions → L@E with custom_ttl_map (consolidated)
-    """
-    # Collect extension-based cache rules that apply to this domain
-    custom_ttl_map = {}  # extension → ttl_seconds
-    bypass_extensions = set()
-
-    for rule in all_rules.get("cache", []):
-        if not rule.get("enabled", True):
-            continue
-        expr = rule.get("expression", "true")
-        cond, raw_expr = parse_expression(expr)
-        hosts = extract_host_filter(cond, raw_expr or expr)
-        if not rule_applies_to_domain(hosts, hostname, apex):
-            continue
-
-        # Only look at extension-based rules
-        extensions = _extract_extensions_from_condition(cond)
-        if not extensions:
-            continue
-
-        ap = rule.get("action_parameters", {})
-        if not ap.get("cache", True):
-            # Bypass cache for these extensions — they override default caching
-            bypass_extensions.update(ext.lower() for ext in extensions)
-            continue
-
-        edge_ttl = ap.get("edge_ttl", {})
-        if edge_ttl.get("mode") == "override_origin":
-            ttl = edge_ttl.get("default", 7200)
-            for ext in extensions:
-                custom_ttl_map[ext.lower()] = ttl
-
-    # Remove bypassed extensions from custom_ttl_map
-    for ext in bypass_extensions:
-        custom_ttl_map.pop(ext, None)
-
-    # Determine path
-    custom_count = len(custom_ttl_map)
-
-    if custom_count <= 20:
-        # Path 1 (0 custom) or Path 2 (≤20 custom):
-        # Create individual cache behaviors for custom TTL extensions
-        for ext, ttl in sorted(custom_ttl_map.items()):
-            ext_path = f"*.{ext}"
-            beh = find_or_create_behavior(ir, ext_path, domain_config, origin_content)
-            # override_origin forces this exact TTL — min=default=max, same
-            # reasoning as _apply_cache_setting (a >86400s value would otherwise
-            # exceed the behavior's default max_ttl and fail CloudFront's API).
-            beh["cache_policy"]["ttl"]["min"] = ttl
-            beh["cache_policy"]["ttl"]["default"] = ttl
-            beh["cache_policy"]["ttl"]["max"] = ttl
-
-        # L@E with empty map — handles remaining ~70 extensions at default 7200s
-        ir["metadata"]["lambda_edge"]["origin_response"] = {
-            "type": "default_cache",
-            "custom_ttl_map": {},
-        }
-    else:
-        # Path 3 (>20 custom): consolidate into L@E custom_ttl_map
-        ir["metadata"]["lambda_edge"]["origin_response"] = {
-            "type": "default_cache",
-            "custom_ttl_map": custom_ttl_map,
-        }
 
 
 def _extract_extensions_from_condition(condition):

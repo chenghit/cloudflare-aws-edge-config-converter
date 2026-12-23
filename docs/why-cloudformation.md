@@ -20,7 +20,6 @@ A HashiCorp maintainer [confirmed in October 2024](https://github.com/hashicorp/
 
 The 3-level limit is easy to hit with real-world WAF rules:
 
-- Skip rules with scope-down: A rule with `AND(condition, condition)` gets wrapped in `AND(NOT(label_match), original_AND)` for scope-down. That's AND-in-AND, which Terraform rejects.
 - Rate-based rules: `rate_based > scope_down > AND(NOT(label_match), original_conditions)` is already 3 levels before the original conditions add any nesting.
 - Complex expressions: `(A OR B) AND (C OR D)` is 3 levels. Adding scope-down pushes it to 4+.
 
@@ -65,7 +64,7 @@ Switching to CloudFormation was part of a larger architectural change. The entir
 | API token cost | ~$2–5 per run | $0 |
 | Reproducibility | Varies between runs | Identical every time |
 
-The old pipeline used 3 LLM subagents with 16 reference documents to generate Terraform. The new pipeline is 7 Python scripts totaling ~1,500 lines. Same input always produces the same output.
+The old pipeline used 3 LLM subagents with 16 reference documents to generate Terraform. The new pipeline is 7 Python scripts and their shared modules. Same input always produces the same output.
 
 ## CDN Pipeline Still Uses Terraform
 
@@ -73,8 +72,8 @@ The CDN pipeline (CloudFront distributions, cache policies, CloudFront Functions
 
 ## Fitting AWS's hard per-WebACL caps
 
-AWS caps a WebACL at 10 rate-based rules and 50 reference statements (IP-set + regex-set + rule-group + managed-rule-group references). Neither cap can be raised, not even via Service Quotas. One WebACL per proxied domain would mean 100 WebACLs for 100 domains. Instead, the pipeline uses a rule-group overflow packer. It moves overflow rate-based rules and IP-set references into referenced custom rule groups, which escape both caps. A rule group holds ≤4 rate-based rules and ≤50 references, and the WebACL pays just 1 reference for the whole group.
+AWS caps a WebACL at 10 rate-based rules and 50 reference statements (IP-set + regex-set + rule-group + managed-rule-group references). Neither cap can be raised, not even via Service Quotas or AWS Support. One WebACL per proxied domain would mean 100 WebACLs for 100 domains. Instead, the pipeline uses a rule-group overflow packer. It moves overflow rate-based rules and IP-set references into referenced custom rule groups, which escape both caps. A rule group holds ≤4 rate-based rules and ≤50 references, and the WebACL pays just 1 reference for the whole group.
 
 The packer preserves Cloudflare phase order (custom → rate → managed) and label semantics. When a rule moves across the WebACL↔rule-group boundary, every `LabelMatchStatement` is rewritten to the correct bare/fully-qualified form. So the default is a stable 2 WebACLs even for configs that reference far more than 50 IP sets.
 
-`--force-split` (one WebACL per proxied domain, host conditions stripped) remains available if you want it for other reasons; it uses the same packer. The generated deployment README includes a Quota Usage section showing actual reference counts per WebACL. A config is only undeployable when a WebACL's WCU exceeds the 5000 hard cap or a single rule is too complex to fit one rule group. The pipeline reports this as `STATUS: BLOCKED`.
+`--force-split` (one WebACL per proxied domain, host conditions stripped) remains available if you want it for other reasons; it uses the same packer. `migration-report.html` shows the actual counts per WebACL under "WebACLs and quotas". If a WebACL's WCU exceeds the 5000 hard cap or a single rule is too complex to fit one rule group, the config can't be deployed and the pipeline reports `STATUS: BLOCKED`. If the config needs more than 500 stack resources, the CloudFormation limit, the pipeline stops with `STATUS: FATAL` and tells you the number.

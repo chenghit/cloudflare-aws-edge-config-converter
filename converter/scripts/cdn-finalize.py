@@ -450,8 +450,7 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
     # one means the config must be redesigned before it can deploy. The messages
     # say which, so the user doesn't waste a Support request on an unraisable
     # limit. See _quota_warn.
-    def _quota_warn(count, limit, hard, subject, raise_via="Service Quotas",
-                    limit_label="default quota"):
+    def _quota_warn(count, limit, hard, subject, limit_label="default quota"):
         """Append a soft/hard quota warning if count exceeds (or nears) limit.
 
         Each over-limit warning starts with a machine-readable tag so the final
@@ -463,8 +462,7 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
                            blocked only until the quota is raised, then deploys
                            unchanged (the tool has already minimized usage via
                            dedup — there is no further code-side lever).
-        `raise_via` names where to request the increase (some quotas are
-        Support-only, not in the Service Quotas console). `limit_label` names the
+        `limit_label` names the
         limit in the message — "default quota" for the built-in defaults, or e.g.
         "declared quota" when the user supplied a custom value (round-14 finding
         3: never call a user-declared value the "default")."""
@@ -478,7 +476,7 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
                 all_warnings.append(
                     f"{QUOTA_RAISE} — {subject}: {count} exceeds the {limit_label} of "
                     f"{limit} (SOFT). The conversion is correct; request an increase via "
-                    f"{raise_via}, then deploy unchanged. Deploy is blocked until raised.")
+                    f"Service Quotas, then deploy unchanged. Deploy is blocked until raised.")
         elif not hard and count > limit * 0.8:
             all_warnings.append(
                 f"{subject}: {count} approaching the {limit_label} of {limit} (SOFT).")
@@ -544,13 +542,13 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
             # CSP length vs the EFFECTIVE account quota (default 1783, raisable to 8192). The
             # conversion is EXACT regardless; over the effective quota → QUOTA-RAISE (deploy
             # blocked until the account quota is raised, then deploys unchanged). This is a
-            # soft, raisable limit — request an increase via AWS Support (not Service Quotas).
+            # soft, raisable limit — raised via Service Quotas (L-E9944CCE).
             csp_entry = (cfg.get("security_headers") or {}).get("Content-Security-Policy")
             csp_val = ((csp_entry or {}).get("normalized") or {}).get("value") if csp_entry else None
             if isinstance(csp_val, str):
                 _quota_warn(len(csp_val), eff_csp_quota, False,
                             f"Response headers policy {pid} (used by {used}) "
-                            f"Content-Security-Policy length", raise_via="AWS Support",
+                            f"Content-Security-Policy length",
                             limit_label=("declared quota" if csp_quota_is_custom
                                          else "default quota"))
 
@@ -585,15 +583,14 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
     # Per-account totals the pipeline can know here: one distribution per proxied
     # host (SOFT: 500). NOTE: the KVS-store quota is NOT checked here — KVS is
     # content-hash DEDUPED in Stage 8 (cdn-generate-js), so the real store count
-    # (shared groups + standalone) is only known there, and that's where the 50
+    # (shared groups + standalone) is only known there, and that's where the 200
     # SOFT quota is checked. Counting per-host here (one KVS per host needing it)
     # would grossly over-report (e.g. 54 hosts → 2 actual stores) — a false alarm.
     _quota_warn(len(all_irs), 500, False, "Distributions per account (one per proxied host)")
 
     # CFF count quota (default 100) is checked post-dedup in Stage 8 (generate-js),
-    # which reports the actual deduped CFF_TOTAL. This quota is NOT in Service
-    # Quotas — it's raised via an AWS Support case, not self-service (that's what
-    # the Stage-8 runtime message says). The CFF SIZE limit (10 KB) is HARD and
+    # which reports the actual deduped CFF_TOTAL. It is raised via
+    # Service Quotas. The CFF SIZE limit (10 KB) is HARD and
     # enforced there too.
 
     # CORS credentials + wildcard check

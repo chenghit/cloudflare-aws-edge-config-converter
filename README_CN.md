@@ -2,7 +2,7 @@
 
 **跟 AI 对话，就能把 Cloudflare 配置自动转换成 AWS 边缘服务配置**
 
-本工具读取 Cloudflare 配置备份，生成可以直接部署的 AWS WAF（CloudFormation）和 CloudFront（Terraform）配置，包括缓存策略、CloudFront Functions、Lambda@Edge 和 KVS 数据。备份用 `backup/` 目录里自带的脚本生成。
+本工具读取 Cloudflare 配置备份，生成可以直接部署的 AWS WAF（CloudFormation）和 CloudFront（Terraform）配置，包括缓存策略、CloudFront Functions 和 KVS 数据。备份用 `backup/` 目录里自带的脚本生成。
 
 ## 快速开始
 
@@ -52,11 +52,11 @@ agent 会先告诉你有哪些准备工作要手动做，再按报告里的部�
 
 - **一个 AI 编码 agent**：Claude Code、Kiro CLI、Codex、Cursor 都行，其他能读 markdown 文件、能运行 shell 命令的 agent 也可以。agent 只需要理解用户意图、运行脚本，以及为非英文用户翻译部署文档。支持 Agent Skills 格式的工具（Kiro CLI、Claude Code）会自动发现 `converter/SKILL.md`。其他工具读取 `AGENTS.md`（很多会自动读取），没有自动读取就由你指给它。
 - **Terraform** >= 1.8.0，AWS Provider >= 6.x：[安装 Terraform](https://developer.hashicorp.com/terraform/install)。只有 CDN 流程需要。WAF 流程用 CloudFormation，不需要 Terraform。
-- **Python 3**：WAF 和 CDN 流程的脚本都需要。WAF 流程全部用 Python 完成（表达式解析、分析、验证、CloudFormation 生成）。CDN 用 Python 做规则预处理、IR 校验和合并（Stage 3–7.6）。macOS 和大多数 Linux 发行版已预装。转换流程只用标准库，无需第三方包。**部署阶段**：有 KVS 的 CDN 域名（批量重定向、IP 列表、错误页面）会生成 `seed-kvs.py` 脚本，需要**带 CRT 扩展的 `boto3`**，CloudFront KeyValueStore 的 SigV4a 签名要用到。部署前运行 `pip install 'boto3[crt]'`（记得加引号）安装。只装普通 `boto3`，导入数据时会报签名错误。
+- **Python 3**：WAF 和 CDN 流程的脚本都需要。WAF 流程全部用 Python 完成（表达式解析、分析、验证、CloudFormation 生成）。CDN 用 Python 做规则预处理、IR 校验和合并（Stage 3–7.6）。macOS 和大多数 Linux 发行版已预装。转换流程只用标准库，无需第三方包。**部署阶段**：`resolve-certs.py` 要用 `boto3`。有 KVS 的 CDN 域名（批量重定向、IP 列表、大洲或欧盟条件）还会生成 `seed-kvs.py` 脚本，需要**带 CRT 扩展的 `boto3`**，CloudFront KeyValueStore 的 SigV4a 签名要用到。部署前运行 `pip install 'boto3[crt]'`（记得加引号）安装。只装普通 `boto3`，导入数据时会报签名错误。
 - **模型**：转换流程本身对模型没有要求。所有脚本都是确定性 Python，零 LLM 调用。
 - **备份步骤需要**：`bash`、`curl` 和 `jq`。详见 `backup/README.md`。
 - **ACM 证书**（仅 CDN）：CloudFront 要求证书位于 us-east-1。部署前先申请好 SAN 能覆盖各域名的证书。一层通配符只覆盖一层，`*.example.com` 覆盖 `www.example.com`，四级子域名 `app.eu.example.com` 则需要 `*.eu.example.com`（一张证书可以同时挂这两个 SAN）。工具生成的 `resolve-certs.py` 会按 SAN 覆盖把已签发的证书匹配到每个域名，把 ARN 填进各域名的 `certs.auto.tfvars.json`（这个文件由工具专用）。在 `terraform apply` 前运行这个脚本，想换证书就用 `-var cert_arn_<san>=arn:...` 覆盖。
-- **输入格式**：支持自带的 `backup/` 脚本生成的备份。不兼容 [cf-terraforming](https://github.com/cloudflare/cf-terraforming)，原因见 [为何不用 cf-terraforming？](./docs/why-not-cf-terraforming.md)
+- **输入格式**：支持自带的 `backup/` 脚本生成的备份。不兼容 [cf-terraforming](https://github.com/cloudflare/cf-terraforming)，原因见 [为何不用 cf-terraforming？](./docs/why-not-cf-terraforming_CN.md)
 
 ## 转换范围
 
@@ -82,7 +82,7 @@ agent 会先告诉你有哪些准备工作要手动做，再按报告里的部�
 
 **WAF 流程**（全 Python，零 LLM）：分析 IP 列表 → 分析自定义规则 → 分析速率限制 → 合并 → 校验 → 生成 CloudFormation（超出的规则移到规则组，让每个 WebACL 保持在 AWS 硬限制内）
 
-WAF 流程默认生成 2 个 WebACL（website + api）。AWS 规定每个 WebACL 最多 10 条速率规则、50 条引用语句，这是硬上限。超出的速率规则和 IP set 引用会移到规则组，再由 WebACL 引用这个规则组。规则组里的规则不占用这两个上限，整个规则组只算 WebACL 的 1 条引用。所以引用超过 50 条，也不用再按域名拆分 WebACL。`--force-split`（每个代理域名一个 WebACL）仍可按需使用，超出的规则同样会移到规则组。每个 WebACL 包含搜索引擎标签规则（Googlebot/Bingbot/YandexBot）、Anti-DDoS（排除搜索引擎）和 always-on challenge 规则（Count 模式，用户确认后手动改为 Challenge）。只有两种情况无法部署：某个 WebACL 的 WCU 超过 5000 硬上限，或者单条规则太复杂，一个规则组装不下。这时工具会报告 `STATUS: BLOCKED`（模板仍会写出供检查）。
+WAF 流程默认生成 2 个 WebACL（website + api）。AWS 规定每个 WebACL 最多 10 条速率规则、50 条引用语句，这是硬上限。超出的速率规则和 IP set 引用会移到规则组，再由 WebACL 引用这个规则组。规则组里的规则不占用这两个上限，整个规则组只算 WebACL 的 1 条引用。所以引用超过 50 条，也不用再按域名拆分 WebACL。`--force-split`（每个代理域名一个 WebACL）仍可按需使用，超出的规则同样会移到规则组。website WebACL 包含搜索引擎标签规则（Googlebot/Bingbot/YandexBot）、Anti-DDoS（排除搜索引擎）和 always-on challenge 规则（Count 模式，用户确认后手动改为 Challenge）。api WebACL 只有 Anti-DDoS 规则，并且关掉了 Challenge。用 `--force-split` 时，每个 WebACL 都带 website 这一套。只有两种情况无法部署：某个 WebACL 的 WCU 超过 5000 硬上限，或者单条规则太复杂，一个规则组装不下。这时工具会报告 `STATUS: BLOCKED`（模板仍会写出供检查）。
 
 **CDN 流程**（0 个 LLM 阶段 + 10 个 Python 脚本）：解析 DNS + 生成域名配置 → 预处理规则 → 校验 IR → 合并去重 → 校验最终 IR → 生成共享策略 → 生成每域名 Terraform 骨架 → 生成每域名测试脚本 → 生成每域名 JS → 校验 JS
 
@@ -130,16 +130,21 @@ cloudflare-to-aws-cdn/
     ├── modules/
     │   └── cloudfront_distribution/ # 共享模块（勿编辑）
     ├── shared/
-    │   └── policies.tf              # 去重后的 CachePolicy、ORP、RHP
+    │   ├── policies.tf              # 去重后的 CachePolicy、ORP、RHP
+    │   ├── functions.tf             # 共享的 CFF 资源（按内容哈希去重）
+    │   ├── kvs-data.json            # 共享的 KVS 数据（有共享 KVS 时）
+    │   └── seed-kvs.py              # terraform apply 之后导入共享 KVS 数据
     └── domains/
         └── <域名>/
             ├── main.tf              # Module call（约 50-80 行）
             ├── outputs.tf
-            ├── functions.tf
-            ├── kvs.tf               # 仅当有批量重定向时
-            ├── functions/
-            │   └── viewer_request.js
-            └── lambda/              # 仅当某条 default-cache-TTL 规则需要时
+            ├── functions.tf         # 引用共享 CFF，或定义独立 CFF
+            ├── kvs.tf               # 仅当域名有自己的 KVS 时
+            ├── kvs-data.json        # 仅当域名有自己的 KVS 时
+            ├── seed-kvs.py          # 仅当域名有自己的 KVS 时
+            ├── test-cdn-rules.py    # 部署后的验证脚本
+            └── functions/           # 仅当域名有独立 CFF 时
+                └── <域名>_viewer_request.js
 ```
 
 </details>
@@ -147,24 +152,24 @@ cloudflare-to-aws-cdn/
 <details>
 <summary>部署顺序</summary>
 
-共享策略 → Lambda@Edge（如有）→ 各域名独立部署 → KVS 数据导入 → DNS 切换。详见 [部署指南](./docs/deployment-guide.md)。
+ACM 证书 → 共享策略和函数 → 各域名独立部署 → KVS 数据导入 → DNS 切换。详见 [部署指南](./docs/deployment-guide_CN.md)。
 
 </details>
 
 <details>
 <summary>扩展性与限速</summary>
 
-- **设计目标：** 已测试最多 54 个代理域名。更大的 zone 应该也没问题，Python 脚本一次就能处理所有域名。
+- **设计目标：** 每个 zone 最多测过 54 个代理域名。更大的 zone 应该也没问题，Python 脚本一次就能处理所有域名。
 - **每次转换一个 zone。** 备份里有多个域名很正常（`config.example` 就自带两个），agent 会逐个转换到各自独立的输出目录，无需重新备份。
 - **CFF 配额：** 默认 100 个/账号。相同的 CFF 会按内容哈希自动去重，多个域名共享（如 54 域名 → 5 CFF）。只有大量域名各有独立的 CFF 逻辑时才需要留意。
-- **KVS 配额：** 默认 50 个/账号（软限制）。相同的 KVS 也会按内容哈希去重，多个域名共享（如 54 域名 → 2 KVS）。去重后仍超限请[申请提额](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。
+- **KVS 配额：** 默认 200 个/账号（软限制）。相同的 KVS 也会按内容哈希去重，多个域名共享（如 54 域名 → 2 KVS）。去重后仍超限请[申请提额](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。
 
 </details>
 
 <details>
 <summary>预计转换时间</summary>
 
-转换时间取决于规则/域名数量。以下基准使用项目自带的 `examples/cloudflare-configs/`：1 个 zone、54 个代理域名、80+ 条 CDN 规则 + 20 条 WAF 规则，覆盖 12+ 种规则类型，包括正则表达式、OR 条件、地理路由、CORS、批量重定向、内联错误页面和 KV 存储数据。
+以下基准使用项目自带的 `examples/cloudflare-configs/`：1 个 zone、54 个代理域名、80+ 条 CDN 规则 + 20 条 WAF 规则，覆盖 12+ 种规则类型，包括正则表达式、OR 条件、地理路由、CORS、批量重定向、内联错误页面和 KV 存储数据。
 
 | 流程 | 时间 |
 |------|------|
@@ -174,9 +179,6 @@ cloudflare-to-aws-cdn/
 时间分布：
 - **WAF**：整条 Python 流程总计 <1 秒（无 LLM 调用）。
 - **CDN**：全部 10 个 Python 阶段总计 <1 秒。全自动，不需要用户操作。
-
-影响因素：
-- **域名数量**不影响大部分阶段（Python 一次处理所有域名）。
 
 </details>
 
@@ -214,7 +216,7 @@ aws acm request-certificate \
 - **每账号每区域 IP set 数量**：100（软限制，可申请提额）
 - **每账号每区域 WebACL 数量**：100（软限制）
 
-WAF 流程默认生成 2 个 WebACL。超出的速率规则和 IP set 引用会移到规则组，由 WebACL 引用，这样每个 WebACL 都在 10 条速率规则 / 50 条引用的硬上限内（规则组里的引用不计入这两个上限）。在 `--force-split` 模式下，内联 IP set 超过 100 个时，会跨规则去重。生成的部署手册包含 Quota Usage 表格。详见 [为什么用 CloudFormation](./docs/why-cloudformation_CN.md)。
+WAF 流程默认生成 2 个 WebACL。超出的速率规则和 IP set 引用会移到规则组，由 WebACL 引用，这样每个 WebACL 都在 10 条速率规则 / 50 条引用的硬上限内（规则组里的引用不计入这两个上限）。在 `--force-split` 模式下，内联 IP set 超过 100 个时，会跨规则去重。实际用量见 `migration-report.html` 的 "WebACLs and quotas" 一节。详见 [为什么用 CloudFormation](./docs/why-cloudformation_CN.md)。
 
 </details>
 

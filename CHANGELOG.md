@@ -22,6 +22,13 @@ The converter used to guess when it met a condition it could not convert, and st
 - The example configuration has two more custom rules: one matches JA3 and JA4 fingerprints, the other blocks encoded path variants for clients outside an IP list. They add 47 WCU.
 - New `test/test_waf_semantics.py` compares the Cloudflare and AWS result of every supported field and operator on sample requests.
 
+### CDN converter: quotas and unused Lambda@Edge code
+
+- The KeyValueStore quota check uses the current default of 200 stores per account. It used 50. The messages for the KeyValueStore, CloudFront Functions and Content-Security-Policy quotas now point to Service Quotas, not to AWS Support.
+- The code for a Lambda@Edge default-cache function is gone. It was never switched on, and the function would have done nothing. The report still has a working function that you can add by hand.
+- The generated `seed-kvs.py` asks for `boto3[crt]`. Plain `boto3` cannot sign the request.
+- The documentation is revised in both languages. It now covers the certificate step, shared KeyValueStores and templates over 51 KB, and no longer describes files and features that do not exist.
+
 ### One report instead of scattered Markdown files
 
 `generate-report.py` writes `migration-report.html` at the top of the output folder. It replaces `README_aws-waf-deployment.md` and `conversion_report.md`, and covers WAF and CDN on one page: status, blockers, excluded domains, conversion results and deployment steps. Repeated items are grouped, so the 2,796 CDN entries of the example configuration fit in about 25 rows.

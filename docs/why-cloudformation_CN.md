@@ -6,7 +6,7 @@ WAF pipeline 生成 CloudFormation JSON 模板，不生成 Terraform HCL。这�
 
 ## Terraform Provider 一个修不了的 Bug
 
-Terraform AWS provider 对 WAFv2 的 statement 嵌套硬编码了 3 层限制（[hashicorp/terraform-provider-aws#14377](https://github.com/hashicorp/terraform-provider-aws/issues/14377)）。这个 issue 从 2020 年 7 月开到现在，至今未修复。
+Terraform AWS provider 对 WAFv2 的 statement 嵌套硬编码了 3 层限制（[hashicorp/terraform-provider-aws#14377](https://github.com/hashicorp/terraform-provider-aws/issues/14377)）。这个 issue 从 2020 年 7 月开到现在，截至 2026 年仍未修复。
 
 AWS WAF API 本身没有这个限制，[文档明确说明](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statements-logical.html)语句可以嵌套到任意深度。限制完全来自 Terraform provider 的 schema。
 
@@ -20,9 +20,8 @@ HashiCorp 维护者在 [2024 年 10 月确认](https://github.com/hashicorp/terr
 
 真实的 WAF 规则很容易碰到 3 层限制：
 
-- 带 scope-down 的 Skip 规则：为了实现 scope-down，`AND(条件A, 条件B)` 外面要再包一层，变成 `AND(NOT(label_match), 原始AND)`。这就是 AND 嵌套 AND，Terraform 直接拒绝。
 - Rate-based 规则：`rate_based > scope_down > AND(NOT(label_match), 原始条件)` 已经是 3 层，原始条件自己的嵌套还没算进去。
-- 复杂表达式：`(A OR B) AND (C OR D)` 本身就是 3 层。加上 scope-down 就超过 4 层。
+- 复杂表达式：`(A OR B) AND (C OR D)` 本身就是 3 层。加上 scope-down 至少 4 层。
 
 这个错误到 `terraform apply` 时才会出现，`terraform validate` 检查不出来。
 
@@ -65,7 +64,7 @@ CloudFormation 还支持直接在 AWS Console 部署：上传 JSON 文件，点�
 | API token 成本 | 每次约 $2–5 | $0 |
 | 可复现性 | 每次运行结果可能不同 | 每次完全相同 |
 
-旧 pipeline 使用 3 个 LLM 子代理和 16 个参考文档来生成 Terraform。新 pipeline 是 7 个 Python 脚本共约 1,500 行代码。相同输入永远产生相同输出。
+旧 pipeline 使用 3 个 LLM 子代理和 16 个参考文档来生成 Terraform。新 pipeline 是 7 个 Python 脚本，外加几个共用模块。相同输入永远产生相同输出。
 
 ## CDN Pipeline 仍然使用 Terraform
 
@@ -77,4 +76,4 @@ AWS 对每个 WebACL 有两个硬上限：10 条速率规则和 50 条引用语�
 
 Cloudflare 的固定阶段顺序（custom → rate → managed）和 label 语义都会保留。规则跨 WebACL↔rule-group 边界移动时，每个 `LabelMatchStatement` 都会改写成正确的 bare/fully-qualified 形式。所以配置引用的 IP set 就算远超 50 个，默认输出仍是稳定的 2 个 WebACL。
 
-`--force-split`（每个代理域名一个 WebACL，剥离 host 条件）仍可按需使用，它同样走这个 packer。生成的部署手册包含 Quota Usage 表格，显示每个 WebACL 的实际引用数。只有两种情况无法部署：某个 WebACL 的 WCU 超过 5000 硬上限，或单条规则复杂到一个 rule group 装不下。这时会报告 `STATUS: BLOCKED`。
+`--force-split`（每个代理域名一个 WebACL，剥离 host 条件）仍可按需使用，它同样走这个 packer。每个 WebACL 的实际用量见 `migration-report.html` 的 "WebACLs and quotas" 一节。某个 WebACL 的 WCU 超过 5000 硬上限，或者单条规则复杂到一个 rule group 装不下，就无法部署，pipeline 会报告 `STATUS: BLOCKED`。需要的 stack 资源超过 500 个（CloudFormation 的上限）时，pipeline 会以 `STATUS: FATAL` 停下，并告诉你具体数量。

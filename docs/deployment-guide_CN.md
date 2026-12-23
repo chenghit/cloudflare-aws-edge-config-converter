@@ -28,7 +28,7 @@ cloudflare-to-aws-waf/
 
 ### WAF 部署
 
-WAF 使用 CloudFormation，一条命令搞定：
+WAF 使用 CloudFormation。模板没有分成多个文件时，一条命令搞定：
 
 ```bash
 cd cloudflare-to-aws-waf
@@ -37,6 +37,8 @@ aws cloudformation deploy \
   --stack-name cloudflare-waf-migration \
   --region us-east-1
 ```
+
+模板超过 51 KB 时必须经过 S3，命令要加上 `--s3-bucket <你的桶>`。需要时，报告里的命令已经带上了。
 
 模板包含所有 IP sets、两个 Web ACL（website + API/file）和托管规则组。CloudFormation 自动处理资源创建顺序。
 
@@ -65,26 +67,43 @@ cloudflare-to-aws-cdn/
     ├── modules/
     │   └── cloudfront_distribution/ # 共享 module（别改）
     ├── shared/
-    │   └── policies.tf              # 去重后的 CachePolicy, ORP, RHP 资源 + outputs
+    │   ├── policies.tf              # 去重后的 CachePolicy, ORP, RHP 资源 + outputs
+    │   ├── functions.tf             # 共享函数和共享 KVS store
+    │   ├── functions/               # 共享函数的代码
+    │   ├── kvs-data.json            # 共享 KVS 数据（仅当多个域名共用 store）
+    │   └── seed-kvs.py              # 导入共享 KVS 数据（仅当多个域名共用 store）
     └── domains/
         └── <sanitized_hostname>/
             ├── main.tf              # 调用 cloudfront_distribution module
             ├── outputs.tf           # distribution_id, domain_name, hosted_zone_id
             ├── functions.tf         # aws_cloudfront_function 资源
-            ├── kvs.tf              # KVS store（仅在有 bulk redirects 时存在）
-            ├── kvs-data.json       # KVS 种子数据（仅在有 bulk redirects 时存在）
-            ├── functions/
-            │   ├── <name>_viewer_request.js
-            │   └── <name>_viewer_response.js   # 仅在有 response header 操作时存在
-            └── lambda/             # 仅当某条 default-cache-TTL 规则需要时
-                └── default_cache_origin_response.js
+            ├── kvs.tf               # KVS store（仅当域名有自己的 store）
+            ├── kvs-data.json        # KVS 种子数据（仅当域名有自己的 store）
+            ├── seed-kvs.py          # 导入 KVS 数据（仅当域名有自己的 store）
+            ├── test-cdn-rules.py    # 部署后的测试
+            └── functions/           # 只有不共享的函数
+                ├── <name>_viewer_request.js
+                └── <name>_viewer_response.js   # 仅在有 response header 操作时存在
 ```
+
+`resolve-certs.py` 在 `terraform/` 下，和 `shared/`、`domains/` 同级。
 
 ### CDN 部署顺序
 
 CDN 输出是一组互相独立的 Terraform root module。**按这个顺序部署：**
 
-#### 第 1 步：部署共享 policies
+#### 第 1 步：填好 ACM 证书
+
+每个 distribution 都要有一张已签发的证书，证书在 `us-east-1`，并且能覆盖它的域名：
+
+```bash
+cd cloudflare-to-aws-cdn/terraform
+./resolve-certs.py
+```
+
+脚本给每个域名找到匹配的证书，把 ARN 写进该域名的 `certs.auto.tfvars.json`。哪个域名没有匹配的证书，脚本会停下来，告诉你要申请什么。运行它需要 `boto3` 和 AWS 凭证。
+
+#### 第 2 步：部署共享资源
 
 ```bash
 cd cloudflare-to-aws-cdn/terraform/shared
@@ -93,9 +112,9 @@ terraform plan
 terraform apply
 ```
 
-这一步创建去重后的全部 CloudFront cache policies、origin request policies 和 response headers policies。各域名的 module 用 `data` source 按名称查找这些 policies，必须先有 policies，才能部署域名。
+这一步创建去重后的全部 CloudFront cache policies、origin request policies 和 response headers policies，还有多个域名共用的函数和 KVS store。各域名的 module 会引用它们，所以要先部署这一步，再部署域名。
 
-#### 第 2 步：部署各域名
+#### 第 3 步：部署各域名
 
 每个域名是独立的 root module，部署顺序随意：
 
@@ -108,20 +127,23 @@ terraform apply
 
 每个域名重复上面的步骤。部署或修改某个域名，不影响其他域名。
 
-Lambda@Edge origin-response 函数（用于 default-cache-behavior 的 TTL）是全自动的。IAM role、archive、Lambda 函数和 `main.tf` 里的 `qualified_arn` 引用都由 scaffold 生成，不用手动替换 ARN。本工具只生成这一种 Lambda@Edge，没有 origin-request 函数，也没有 viewer 事件的 Lambda@Edge。viewer 逻辑只用 CloudFront Functions（CFF）。CFF 超过 10 KB 硬限制时会报告 `SIZE_EXCEEDED`，需要你简化或拆分 Cloudflare 规则。工具绝不会把这部分逻辑移到 Lambda@Edge。
+本工具不生成任何 Lambda@Edge 函数。Cloudflare 按文件扩展名默认缓存的行为没有转换。需要的话，报告里有现成的 origin-response 函数，可以手动加上。
 
-#### 第 3 步：灌入 KVS 数据（如果有的话）
+#### 第 4 步：导入 KVS 数据（如果有的话）
 
-域名目录里有 `kvs-data.json` 时，Terraform 只创建 KVS store，数据要单独灌入。有 KVS 的域名都带一个生成好的 `seed-kvs.py` 脚本：
+Terraform 只创建 KVS store，数据要单独导入。KVS 数据相同的域名共用一个 store，放在 `terraform/shared/`，这些域名自己的目录里就没有 `seed-kvs.py`。`shared/` 和各域名目录里，凡是有 `seed-kvs*.py` 的都要运行：
 
 ```bash
-cd cloudflare-to-aws-cdn/terraform/domains/cdn_example_com
+cd cloudflare-to-aws-cdn/terraform/shared
+python3 seed-kvs.py
+
+cd ../domains/cdn_example_com
 python3 seed-kvs.py
 ```
 
-脚本读取 `kvs-data.json`，通过 `update-keys` API 按 50 条一批写入。需要 `boto3`（`pip install boto3`）和 AWS 凭证。
+脚本读取同目录的 `kvs-data*.json`，通过 `update-keys` API 按 50 条一批写入。需要 AWS 凭证和带 CRT 扩展的 `boto3`（`pip install 'boto3[crt]'`），只装普通 `boto3` 会报签名错误。
 
-#### 第 4 步：验证部署
+#### 第 5 步：验证部署
 
 每个域名都有生成好的 `test-cdn-rules.py` 脚本，部署后用它验证。参数填 CloudFront distribution 域名：
 
@@ -132,7 +154,7 @@ python3 test-cdn-rules.py d111111abcdef8.cloudfront.net
 
 脚本用 curl 测试重定向、错误页面、批量重定向和响应头。需要手动测试的项目（IP 规则、地理条件、origin 切换）会列为 SKIP，并附上说明。
 
-#### 第 5 步：更新 DNS
+#### 第 6 步：更新 DNS
 
 确认每个 CloudFront distribution 正常工作后：
 
@@ -147,5 +169,4 @@ python3 test-cdn-rules.py d111111abcdef8.cloudfront.net
 - `ir/` 目录仅用于调试，部署用不到。里面是转换过程中用到的中间表示和验证报告。
 - **共享 module（`modules/cloudfront_distribution/`）别改。** 它是通用 wrapper，各域名自己的配置都在各自的 `main.tf` 里。
 - **CloudFront Functions 有 10KB 硬大小限制。** 压缩后仍然超限的，整个域名会报告 `SIZE_EXCEEDED`，需要你手动处理。工具不会把 viewer 逻辑移到 Lambda@Edge，viewer 事件只用 CloudFront Functions。请简化或拆分该域名的 Cloudflare 规则，或删除放不下的规则。
-- **CloudFront KVS 默认配额是每账户 50 个 store。** 用 bulk redirects 的域名超过 50 个时，部署前先[申请配额提升](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。
-- **Lambda@Edge IAM role 可能在 `terraform destroy` 后残留。** 边缘副本是异步清理的（可能需要几小时）。销毁后重新部署时，可能要先 `terraform import` 已有的 role。详见[故障排除](./troubleshooting_CN.md)。
+- **CloudFront KVS 默认配额是每账户 200 个 store。** 数据相同的域名共用一个 store。报告仍然提示超限时，部署前先[申请配额提升](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。

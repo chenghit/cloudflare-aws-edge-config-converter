@@ -290,7 +290,6 @@ def main():
                 "hostname": d["hostname"],
                 "apex_domain": d["apex_domain"],
                 "cert_domain": d["cert_domain"],
-                "apply_default_cache_behavior": False,
                 "origin_content": d["origin_content"],
                 "origin_type": d["origin_type"],
             }

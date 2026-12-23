@@ -78,9 +78,9 @@ NOT for:  Migrate from Cloudflare to AWS
 
 ## Data Format Dependency
 
-Beyond file discovery, the conversion pipeline has Python scripts (Stages 3–7.6 in the CDN pipeline, plus WAF IP analysis) that parse and transform configuration data. These scripts are built specifically for the data structure produced by CloudflareBackup, which mirrors the raw JSON responses from Cloudflare's REST API. Field names, nesting, expression syntax, and array structures all follow the Cloudflare API schema directly.
+Beyond file discovery, the conversion pipeline has Python scripts (CDN Stages 1 and 3, plus the WAF analysis and count checks) that parse and transform configuration data. These scripts are built specifically for the data structure produced by CloudflareBackup, which mirrors the raw JSON responses from Cloudflare's REST API. Field names, nesting, expression syntax, and array structures all follow the Cloudflare API schema directly.
 
-The pipeline has not been designed or tested against cf-terraforming's HCL output, Terraform state files, or any other backup format. Supporting a different input format would require rewriting the ingestion layer in the preprocessing scripts (`cdn-preprocess.py`, `waf-analyze-ip.py`) that parse raw Cloudflare data into the pipeline's intermediate representation. Downstream scripts that operate on the IR would not need changes.
+The pipeline has not been designed or tested against cf-terraforming's HCL output, Terraform state files, or any other backup format. Supporting a different input format would require rewriting the ingestion layer in the scripts (`cdn-parse-dns.py`, `cdn-preprocess.py`, `waf-analyze-*.py`, `waf-count-validate.py`, `waf-split-by-host.py`) that parse raw Cloudflare data into the pipeline's intermediate representation. Downstream scripts that operate on the IR would not need changes.
 
 ## The Bottom Line
 

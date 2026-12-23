@@ -12,7 +12,7 @@ CDN pipeline 把以下 Cloudflare 规则类型转换为 CloudFront 等价物：
 |-----------|----------------------|
 | Redirect Rules | CloudFront Functions (viewer-request) |
 | URL Rewrite Rules | CloudFront Functions (viewer-request) |
-| Configuration Rules | Distribution 设置（TLS、HTTP 版本、协议策略） |
+| Configuration Rules | Distribution 设置（最低 TLS 版本、viewer 协议策略） |
 | Origin Rules | CloudFront Functions (`updateRequestOrigin`) 或独立 cache behaviors |
 | Bulk Redirects | KVS + CloudFront Functions |
 | Request Header Transform | CloudFront Functions + Origin Request Policy |
@@ -70,7 +70,7 @@ Cloudflare 把完整请求转发给源站。CloudFront 会剥掉所有不在 cac
 | `browser_check` | Configuration | CloudFront 没有对应项 | AWS WAF Bot Control |
 | `minify` (HTML/CSS/JS) | Configuration | CloudFront 原生不支持 | Origin 端压缩 |
 | `rocket_loader` | Configuration | Cloudflare 专有 JS 优化 | N/A |
-| `hotlink_protection` | Configuration | 需要自定义 referer 检查逻辑 | Lambda@Edge |
+| `hotlink_protection` | Configuration | 需要自定义 referer 检查逻辑 | CloudFront Function（viewer-request） |
 | Device detection headers (UA regex) | Request Header Transform | CloudFront 提供原生设备检测 | Origin Request Policy + `CloudFront-Is-*-Viewer` headers |
 | 含不可映射 CF 变量的动态值 | Request/Response Header Transform | CloudFront Functions 无法计算所有 Cloudflare 表达式 | 手动检查 |
 | 非 path 表达式的 Cloud Connector | Cloud Connector | CloudFront cache behaviors 只能按 path pattern 匹配 | 手动配置 origin |
@@ -88,17 +88,17 @@ Cloudflare 规则如果同时设置 `Access-Control-Allow-Origin: *` 和 `Access
 
 CloudFront Functions 有 10 KB 的**硬**大小限制，无法通过 Service Quotas 或 AWS Support 提高。viewer 事件只使用 CloudFront Functions。本工具从不为 viewer-request/response 回退到 Lambda@Edge，因为 L@E 会增加延迟和每请求成本，还会改变执行模型。
 
-某域名的 `viewer_request.js` 或 `viewer_response.js` 超过 10 KB 时，工具会先压缩。压缩后仍超限，**整个域名**报告为 `SIZE_EXCEEDED`，交由人工处理，因为 CFF 无法部分部署，request/response 又是一个逻辑单元。工具不会静默丢弃操作，也不会迁移到 Lambda@Edge。你可以简化或拆分该 host 的 Cloudflare 规则，或者删除放不下的规则。`origin_override` 始终留在 CFF 里，用 `cf.updateRequestOrigin`。Lambda@Edge 只用于 default-cache-behavior 的 TTL origin-response，不用于 viewer 事件，也不用于 custom error。
+某域名的 `viewer_request.js` 或 `viewer_response.js` 超过 10 KB 时，工具会先压缩。压缩后仍超限，**整个域名**报告为 `SIZE_EXCEEDED`，交由人工处理，因为 CFF 无法部分部署，request/response 又是一个逻辑单元。工具不会静默丢弃操作，也不会迁移到 Lambda@Edge。你可以简化或拆分该 host 的 Cloudflare 规则，或者删除放不下的规则。`origin_override` 始终留在 CFF 里，用 `cf.updateRequestOrigin`。本工具不生成任何 Lambda@Edge 函数。
 
 ### CloudFront 配额限制
 
-配额标注为**软**（可提高）或**硬**（必须重新设计）。大多数软配额可以在 Service Quotas 自助提高。少数（如 Functions per account）不在 Service Quotas 里，需要开 AWS Support case。转换报告的每条警告都会标明是哪种，免得你为无法提高的限制去提交请求。
+配额标注为**软**（可提高）或**硬**（必须重新设计）。软配额在 Service Quotas 里提高。转换报告的每条警告都会标明是哪种，免得你为无法提高的限制去提交请求。
 
 | 资源 | 限制 | 软/硬 | 超出时的处理 |
 |----------|-------|-------|---------------------------|
-| 每账号 CloudFront Functions 数量 | 100 | 软（Support case） | Content-hash 去重自动共享相同 CFF（如 54 域名 → 5 CFF）。去重后检查；仍超限则在转换报告中警告。此配额**不**在 Service Quotas 里，不能在控制台自助提高，要开 AWS Support case |
+| 每账号 CloudFront Functions 数量 | 100 | 软 | Content-hash 去重自动共享相同 CFF（如 54 域名 → 5 CFF）。去重后检查；仍超限则在转换报告中警告 |
 | 每账号 distributions 数量 | 500 | 软 | 警告（每个代理 host 一个 distribution） |
-| 每账号 KeyValueStores 数量 | 50 | 软 | 警告（每个需要 KVS 的 host 一个） |
+| 每账号 KeyValueStores 数量 | 200 | 软 | KVS 数据相同的域名共用一个 store。去重后仍超限则警告 |
 | 每个 distribution 的 cache behaviors | 75 | 软 | 校验报错 + 警告。提高配额或减少 Cloudflare 规则 |
 | 每账号自定义 cache/ORP/RHP policy 数量 | 各 20 | 软 | 警告 |
 | Cache policy headers / cookies / query strings (whitelist) | 各 10 | 软 | 校验报错 + 警告。通过 Service Quotas 提高配额之前，配置无法部署 |
@@ -226,26 +226,23 @@ packer 保留 Cloudflare 固定的阶段顺序（custom → rate → managed）�
 ### 会改变的速率限制语义
 
 - **`mitigation_timeout`（封禁时长）会丢失。** Cloudflare 可以在触发后固定封禁一段时间。AWS WAF 只在滑动窗口速率持续超限时封禁（速率下降后约 ≤30s 解封）。AWS 没有对应能力，这个字段不会带过来。速率规则本身仍会转换（阈值 + 窗口），只是丢掉固定封禁时长。这个限制针对整个功能，所以写在本文里，生成的报告不会逐条标注。
-- **过低的阈值会被放大，不会被丢弃。** AWS 每个评估窗口（{60,120,300,600} 秒）最低速率是 10。Cloudflare 速率低于这个值时，会放大到第一个合法窗口，兜底为 10/600s。结果略微宽松，报告中会注明。
+- **过低的阈值会被放大，不会被丢弃。** AWS 每个评估窗口（{60,120,300,600} 秒）最低速率是 10。Cloudflare 速率低于这个值时，工具按同样的速率换算到更长的窗口，取第一个能达到 10 次的窗口，并向上取整。哪个窗口都达不到 10 次，就用每 600 秒 10 次。这比原来宽松，报告会在这条规则上注明。
 - **计数器按 WebACL 实例计数。** 一个 WebACL 挂到 N 个 CloudFront distribution 时，这些 distribution 共享一个计数器（符合 Cloudflare 的 zone-wide 语义）。工具不合并不同的速率规则。如果共享计数器，客户端把请求分散到多个路径时，请求量远低于各规则的阈值就会被限流。
-- **部分速率规则整条无法转换（报告为 `NON_CONVERTIBLE`）。** AWS 无法复现速率规则的计数语义时，整条规则列入报告，交由人工重建，不会转换成错误的阈值。有三种情况。`requests_to_origin`：Cloudflare 只计回源、未命中缓存的请求，而 CloudFront 上的 WebACL 在缓存前运行，对所有请求计数，同一阈值会更早触发。`counting_expression`：独立计数表达式在 AWS 上没有对应。第三种是 characteristics 不是 `{ip.src, cf.colo.id}` 子集、或不含 `ip.src` 的聚合：header/cookie/path/ASN 等需要 RBR `CUSTOM_KEYS`，只有 `cf.colo.id` 或空集则没有 per-source-IP 键。这些规则会在部署 README 中逐条列出。
+- **部分速率规则整条无法转换（报告为 `NON_CONVERTIBLE`）。** AWS 无法复现速率规则的计数语义时，整条规则列入报告，交由人工重建，不会转换成错误的阈值。有三种情况。`requests_to_origin`：Cloudflare 只计回源、未命中缓存的请求，而 CloudFront 上的 WebACL 在缓存前运行，对所有请求计数，同一阈值会早得多就触发。`counting_expression`：独立计数表达式在 AWS 上没有对应。第三种是 characteristics 不是 `{ip.src, cf.colo.id}` 子集、或不含 `ip.src` 的聚合：header/cookie/path/ASN 等需要 RBR `CUSTOM_KEYS`，只有 `cf.colo.id` 或空集则没有 per-source-IP 键。这些规则会在报告中逐条列出。
 
 ## 通用限制
 
 ### 需要人工审查
 
-AI 生成的配置在上生产前必须人工审查。重点关注：
+生成的配置在上生产前必须人工审查。重点关注：
 - 复杂条件逻辑和正则表达式
 - Origin 路由规则（确认后端映射正确）
 - Cache TTL 值（确认符合业务需求）
 - 安全相关的 headers
 
-### 大规模配置
-
-- **API 速率限制**可能拖慢并行处理。调整 batch size 的方法见 README。
-
 ### 本工具不配置的功能
 
 - **CloudFront access logging**：涉及 S3 bucket、日志格式、共享还是按域名分等决策，超出迁移范围。
-- **Lambda@Edge origin-response**：规则需要它时（default-cache-behavior 的 TTL handler），全自动生成。IAM role、archive、Lambda 函数和 `main.tf` 中的 `qualified_arn` 引用都由 scaffold 生成。工具**不**为 custom-error 规则生成 Lambda@Edge origin-response，也不再生成 CFF+KVS 内联错误页（该路径已退役）。CloudFront 原生 `custom_error_response` 能表达 status/path/remap 的 Custom error 规则才会转换，否则报告为 non-convertible（见上面的 Custom Error 行）。viewer 事件也没有 Lambda@Edge。超过 10 KB 的 CFF 会报告 `SIZE_EXCEEDED` 交由人工处理，绝不移到 L@E。
+- **Lambda@Edge**：本工具不生成任何 Lambda@Edge 函数。Cloudflare 默认会把约 70 种扩展名的文件缓存两小时，CloudFront 没有这个默认行为。需要的话，`migration-report.html` 里有现成的 origin-response 函数，自己在 `us-east-1` 创建，再填到域名 `main.tf` 的 `default_lambda_function_associations`。
+- **带内联内容的自定义错误页**：工具**不**生成 CFF+KVS 错误页（该路径已退役）。CloudFront 原生 `custom_error_response` 能表达 status/path/remap 的 Custom error 规则才会转换，否则报告为 non-convertible（见上面的 Custom Error 行）。
 - **DNS 切换**：工具会生成 CloudFront distributions，但不会动 DNS 记录。确认配置没问题后，你自己更新 DNS 指向 CloudFront。

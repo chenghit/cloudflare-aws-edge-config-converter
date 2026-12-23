@@ -14,7 +14,7 @@ The CDN pipeline converts these Cloudflare rule types to CloudFront equivalents:
 |-----------|----------------------|
 | Redirect Rules | CloudFront Functions (viewer-request) |
 | URL Rewrite Rules | CloudFront Functions (viewer-request) |
-| Configuration Rules | Distribution settings (TLS, HTTP version, protocol policy) |
+| Configuration Rules | Distribution settings (minimum TLS version, viewer protocol policy) |
 | Origin Rules | CloudFront Functions (`updateRequestOrigin`) or independent cache behaviors |
 | Bulk Redirects | KVS + CloudFront Functions |
 | Request Header Transform | CloudFront Functions + Origin Request Policy |
@@ -72,7 +72,7 @@ A **Host override** (Cloudflare Origin Rule) does **not** change this choice. Th
 | `browser_check` | Configuration | No CloudFront equivalent | AWS WAF Bot Control |
 | `minify` (HTML/CSS/JS) | Configuration | Not supported natively in CloudFront | Origin-side minification |
 | `rocket_loader` | Configuration | Cloudflare-specific JS optimization | N/A |
-| `hotlink_protection` | Configuration | Requires custom referer-checking logic | Lambda@Edge |
+| `hotlink_protection` | Configuration | Requires custom referer-checking logic | CloudFront Function (viewer-request) |
 | Device detection headers (UA regex) | Request Header Transform | CloudFront provides native device detection | Origin Request Policy with `CloudFront-Is-*-Viewer` headers |
 | Dynamic values with non-mappable CF variables | Request/Response Header Transform | CloudFront Functions cannot evaluate all Cloudflare expressions | Manual review |
 | Cloud Connector with non-path expressions | Cloud Connector | CloudFront cache behaviors only match on path patterns | Manual origin configuration |
@@ -90,17 +90,17 @@ Earlier builds attempted a TLD-wildcard workaround (replacing `*` with `*.com`, 
 
 CloudFront Functions have a **hard** 10 KB size limit (not raisable via Service Quotas or AWS Support). The tool uses only CloudFront Functions for viewer events. It never falls back to Lambda@Edge for viewer-request/response, because L@E adds latency and per-request cost and changes the execution model.
 
-When a domain's `viewer_request.js` or `viewer_response.js` exceeds 10 KB, the tool minifies it. If it still exceeds the limit, the **whole domain** is reported `SIZE_EXCEEDED` for human intervention, because a CFF can't be partially deployed and request/response are one logical unit. The tool does not silently drop operations or migrate them to Lambda@Edge. You can simplify or split the Cloudflare rules for that host, or drop rules that can't fit. `origin_override` always stays in the CFF as `cf.updateRequestOrigin`. Lambda@Edge is used only for the default-cache-behavior TTL origin-response, never for viewer events and never for custom errors.
+When a domain's `viewer_request.js` or `viewer_response.js` exceeds 10 KB, the tool minifies it. If it still exceeds the limit, the **whole domain** is reported `SIZE_EXCEEDED` for human intervention, because a CFF can't be partially deployed and request/response are one logical unit. The tool does not silently drop operations or migrate them to Lambda@Edge. You can simplify or split the Cloudflare rules for that host, or drop rules that can't fit. `origin_override` always stays in the CFF as `cf.updateRequestOrigin`. The tool generates no Lambda@Edge functions.
 
 ### CloudFront quota limits
 
-Quotas are labeled **soft** (raisable) or **hard** (must redesign). Most soft quotas are raised self-service via Service Quotas; a few (e.g. Functions per account) aren't in Service Quotas and need an AWS Support case. The conversion report states which for each warning, so you don't file a request for an unraisable limit.
+Quotas are labeled **soft** (raisable) or **hard** (must redesign). Soft quotas are raised via Service Quotas. The conversion report states which for each warning, so you don't file a request for an unraisable limit.
 
 | Resource | Limit | Soft/Hard | What happens when exceeded |
 |----------|-------|-----------|---------------------------|
-| CloudFront Functions per account | 100 | Soft (Support case) | Content-hash dedup shares identical CFF across domains (e.g., 54 domains → 5 CFF). Checked post-dedup; warning in conversion report if still exceeded. This quota is **not** in Service Quotas. Raise it via an AWS Support case, not the self-service console |
+| CloudFront Functions per account | 100 | Soft | Content-hash dedup shares identical CFF across domains (e.g., 54 domains → 5 CFF). Checked post-dedup; warning in conversion report if still exceeded. |
 | Distributions per account | 500 | Soft | Warning (one distribution per proxied host) |
-| KeyValueStores per account | 50 | Soft | Warning (one per host needing KVS) |
+| KeyValueStores per account | 200 | Soft | Domains with identical KVS data share one store. Warning if still exceeded after dedup |
 | Cache behaviors per distribution | 75 | Soft | Validation error + warning. Raise via Service Quotas or reduce Cloudflare rules |
 | Custom cache/ORP/RHP policies per account | 20 each | Soft | Warning |
 | Cache policy headers / cookies / query strings (whitelist) | 10 each | Soft | Validation error + warning. The config won't deploy until raised via Service Quotas |
@@ -121,7 +121,7 @@ Quotas are labeled **soft** (raisable) or **hard** (must redesign). Most soft qu
 
 CloudFront path patterns only support the `*` and `?` wildcards, with no regex. When a Cloudflare rule uses a regex/complex path expression that cannot be mapped to a single wildcard pattern:
 
-- **Cache Rules** (TTL / cache-key settings): a cache setting is applied to a specific behavior's cache policy, so its scope must be expressible as that behavior's path pattern. A scope that isn't (regex, a multi-field AND, a negated path) is recorded and reported as **non-convertible**. It is not routed to a Lambda@Edge conditional-cache handler (that sink existed once, consumed nothing, and silently dropped rules; it was removed).
+- **Cache Rules** (TTL / cache-key settings): a cache setting is applied to a specific behavior's cache policy, so its scope must be expressible as that behavior's path pattern. A scope that isn't (regex, a multi-field AND, a negated path) is recorded and reported as **non-convertible**. It is not routed to a Lambda@Edge conditional-cache handler (an earlier version had one, but nothing consumed its output and rules were dropped silently; it was removed).
 - **Other rule types** (redirect, rewrite, header transform, cache **bypass**): these run in a CloudFront Function, which evaluates the full condition per request. They land on the default `"*"` behavior, with the condition rendered into the CFF JS (`request.uri`-based matching). A regex/complex path still works, it just isn't a separate cache behavior.
 
 ### What happens to non-convertible items
@@ -228,7 +228,7 @@ The packer preserves Cloudflare's fixed phase order (custom → rate → managed
 ### Rate-limit semantics that change
 
 - **`mitigation_timeout` (block duration) is lost.** Cloudflare can block a client for a fixed period after a breach. AWS WAF only blocks while the trailing-window rate stays over the limit (unblocks ~≤30s after it drops). AWS has no equivalent, so this field is not carried through. The rate rule still converts (limit + window), only the fixed block duration is dropped. This limitation applies to the whole feature, so it is documented here and not called out per rule in the generated report.
-- **Low thresholds are scaled up, never dropped.** AWS's minimum rate limit is 10 per evaluation window ({60,120,300,600}s). A Cloudflare rate below that is scaled to the first legal window, with a 10/600s fallback. The result is slightly more permissive and is noted in the report.
+- **Low thresholds are scaled up, never dropped.** AWS's minimum rate limit is 10 per evaluation window ({60,120,300,600}s). A Cloudflare rate below that moves to the first longer window where the same rate gives at least 10 requests, rounded up. If no window does, the rule becomes 10 requests per 600 seconds. That is more permissive than the original, and the report says so for the rule.
 - **Counters are per-WebACL-instance.** One WebACL attached to N CloudFront distributions shares one counter across them (matches Cloudflare's zone-wide intent). The tool does not merge distinct rate rules, because a shared counter would throttle a client spreading across paths at a fraction of each rule's intended threshold.
 - **Some rate rules are dropped entirely (reported `NON_CONVERTIBLE`).** When an AWS rate-based rule can't reproduce a rate rule's counting semantics, the whole rule is reported for manual recreation instead of being converted to a wrong threshold. There are three cases. `requests_to_origin`: Cloudflare counts only origin-bound / cache-miss requests, but a CloudFront-scoped WebACL runs before the cache and counts every request, so the same threshold trips far sooner. `counting_expression`: a separate counting expression has no AWS equivalent. The third case is any aggregation whose characteristics are not a subset of `{ip.src, cf.colo.id}` containing `ip.src`: header/cookie/path/ASN keys would need RBR `CUSTOM_KEYS`, and a `cf.colo.id`-only or empty set has no per-source-IP key. Each such rule is listed in the report.
 
@@ -236,18 +236,15 @@ The packer preserves Cloudflare's fixed phase order (custom → rate → managed
 
 ### Manual review required
 
-AI-generated configurations require manual review before production deployment. Pay special attention to:
+The generated configuration requires manual review before production deployment. Pay special attention to:
 - Complex conditional logic and regular expressions
 - Origin routing rules (verify correct backend mapping)
 - Cache TTL values (verify business requirements)
 - Security-sensitive headers
 
-### Large-scale configurations
-
-- **API rate limits** may slow down parallel processing. See the README for guidance on adjusting batch size.
-
 ### Features not configured by this tool
 
 - **CloudFront access logging**: involves decisions (S3 bucket, log format, shared vs per-domain) outside migration scope.
-- **Lambda@Edge origin-response**: this is fully automated when a rule needs it (the default-cache-behavior TTL handler). The scaffold generates the IAM role, archive, Lambda function, and `qualified_arn` reference in `main.tf`. The tool does **not** generate a Lambda@Edge origin-response for custom-error rules, and it does **not** generate CFF+KVS inline custom error pages (that path was retired). Custom error rules convert to native `custom_error_response` when CloudFront can express the status/path/remap, otherwise they are reported non-convertible (see the Custom Error rows above). There is no Lambda@Edge for viewer events either. A CFF over 10 KB is reported `SIZE_EXCEEDED` for human intervention, never moved to L@E.
+- **Lambda@Edge**: the tool generates no Lambda@Edge functions. Cloudflare caches about 70 file extensions for two hours by default, and CloudFront has no such default. If you need it, `migration-report.html` has an origin-response function. Create it in `us-east-1` yourself and set `default_lambda_function_associations` in the domain's `main.tf`.
+- **Custom error pages with inline content**: the tool does **not** generate CFF+KVS error pages (that path was retired). Custom error rules convert to native `custom_error_response` when CloudFront can express the status/path/remap, otherwise they are reported non-convertible (see the Custom Error rows above).
 - **DNS cutover**: the tool generates CloudFront distributions but does not modify DNS records. You must update DNS to point to CloudFront after verifying the configuration.

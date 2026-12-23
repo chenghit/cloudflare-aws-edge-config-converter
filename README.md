@@ -2,7 +2,7 @@
 
 **Automatically convert Cloudflare configurations to AWS edge service configurations through AI conversation**
 
-This tool reads a Cloudflare configuration backup, produced by the backup script in `backup/`. It generates ready-to-deploy AWS WAF (CloudFormation) and CloudFront (Terraform) configurations, including cache policies, CloudFront Functions, Lambda@Edge, and KVS data.
+This tool reads a Cloudflare configuration backup, produced by the backup script in `backup/`. It generates ready-to-deploy AWS WAF (CloudFormation) and CloudFront (Terraform) configurations, including cache policies, CloudFront Functions, and KVS data.
 
 ## Quick Start
 
@@ -52,7 +52,7 @@ For testing without your own config, use `examples/cloudflare-configs/`.
 
 - **An AI coding agent**: Claude Code, Kiro CLI, Codex, Cursor, or any agent that can read a markdown file and run shell commands. The agent only needs to understand user intent, run scripts, and translate deployment guides for non-English users. Tools that support the Agent Skills format (Kiro CLI, Claude Code) auto-discover `converter/SKILL.md`. Other tools read `AGENTS.md` (many read it automatically), or you point them at it.
 - **Terraform** >= 1.8.0 with AWS Provider >= 6.x: [Install Terraform](https://developer.hashicorp.com/terraform/install). Required for the CDN pipeline only. The WAF pipeline uses CloudFormation (no Terraform needed).
-- **Python 3**: Required by both WAF and CDN pipeline scripts. The WAF pipeline is entirely Python-based (expression parsing, analysis, validation, CloudFormation generation). CDN uses Python for rule preprocessing, IR validation, and finalization (Stages 3–7.6). Python 3 is pre-installed on macOS and most Linux distributions. The conversion pipeline needs no third-party packages (stdlib only). **Post-conversion**: CDN domains with KVS (bulk redirects, IP lists, error pages) generate a `seed-kvs.py` script. It requires `boto3` **with the CRT extra** for CloudFront KeyValueStore SigV4a signing. Install it with `pip install 'boto3[crt]'` (quote it) before deploying. Plain `boto3` will fail seeding with a signing error.
+- **Python 3**: Required by both WAF and CDN pipeline scripts. The WAF pipeline is entirely Python-based (expression parsing, analysis, validation, CloudFormation generation). CDN uses Python for rule preprocessing, IR validation, and finalization (Stages 3–7.6). Python 3 is pre-installed on macOS and most Linux distributions. The conversion pipeline needs no third-party packages (stdlib only). **Post-conversion**: `resolve-certs.py` needs `boto3`. CDN domains with KVS (bulk redirects, IP lists, continent or EU conditions) also get a `seed-kvs.py` script, which requires `boto3` **with the CRT extra** for CloudFront KeyValueStore SigV4a signing. Install it with `pip install 'boto3[crt]'` (quote it) before deploying. Plain `boto3` will fail seeding with a signing error.
 - **Model**: The conversion pipeline itself has no model requirement. All scripts are deterministic Python with zero LLM invocations.
 - **For the backup step**: `bash`, `curl`, and `jq`. See `backup/README.md`.
 - **ACM certificates** (CDN only): CloudFront requires certs in us-east-1. Before deploying, provision certificates whose SANs cover your hosts. One wildcard covers a single label, so `*.example.com` covers `www.example.com`, but a deeper `app.eu.example.com` needs `*.eu.example.com` (one cert may carry both as SANs). The generated `resolve-certs.py` matches ISSUED certs to each host by SAN coverage and fills the ARNs into a tool-owned `certs.auto.tfvars.json` per domain. Run it before `terraform apply`, or override a pick with `-var cert_arn_<san>=arn:...`.
@@ -82,7 +82,7 @@ Your AI agent reads `converter/SKILL.md` and runs the deterministic Python scrip
 
 **WAF pipeline** (all Python, zero LLM): analyze IP lists → analyze custom rules → analyze rate limits → merge → validate → generate CloudFormation (a rule-group overflow packer keeps each WebACL under AWS's hard caps)
 
-The WAF pipeline generates 2 WebACLs (website + api). AWS has hard per-WebACL caps of 10 rate-based rules and 50 reference statements. A rule-group overflow packer keeps each WebACL under them by moving the overflow into referenced rule groups, whose contents don't count against those caps. So exceeding 50 references no longer forces one WebACL per domain. `--force-split` (one WebACL per proxied domain) remains available if you want it for other reasons. Each WebACL includes search engine labeling (Googlebot/Bingbot/YandexBot), Anti-DDoS with search engine exclusion, and an always-on challenge rule (Count mode, user activates after review). A config is only undeployable if a WebACL's WCU exceeds the 5000 hard cap or a single rule is too complex to fit one rule group. The tool then reports `STATUS: BLOCKED` (template still written for inspection).
+The WAF pipeline generates 2 WebACLs (website + api). AWS has hard per-WebACL caps of 10 rate-based rules and 50 reference statements. A rule-group overflow packer keeps each WebACL under them by moving the overflow into referenced rule groups, whose contents don't count against those caps. So exceeding 50 references no longer forces one WebACL per domain. `--force-split` (one WebACL per proxied domain) remains available if you want it for other reasons. The website WebACL includes search engine labeling (Googlebot/Bingbot/YandexBot), Anti-DDoS with search engine exclusion, and an always-on challenge rule (Count mode, user activates after review). The api WebACL has only the Anti-DDoS rule, with Challenge turned off. With `--force-split`, every WebACL gets the website set. If a WebACL's WCU exceeds the 5000 hard cap or a single rule is too complex to fit one rule group, the config can't be deployed. The tool then reports `STATUS: BLOCKED` (template still written for inspection).
 
 **CDN pipeline** (0 LLM stages + 10 Python scripts): parse DNS + generate scope → preprocess rules → validate IR → finalize + dedup → validate final IR → generate shared policies → generate per-domain Terraform scaffold → generate per-domain test scripts → generate per-domain JS → validate JS
 
@@ -139,12 +139,12 @@ cloudflare-to-aws-cdn/
             ├── main.tf              # Module call (~50-80 lines)
             ├── outputs.tf
             ├── functions.tf         # Refs shared CFF or defines independent CFF
-            ├── kvs.tf               # Only if bulk redirects exist
-            ├── seed-kvs.py          # Only if KVS exists
+            ├── kvs.tf               # Only if the domain has its own KVS
+            ├── kvs-data.json        # Only if the domain has its own KVS
+            ├── seed-kvs.py          # Only if the domain has its own KVS
             ├── test-cdn-rules.py    # Post-deployment validation script
-            ├── functions/           # Only if domain has independent CFF
-            │   └── <domain>_viewer_request.js
-            └── lambda/              # Only if a default-cache-TTL rule needs it
+            └── functions/           # Only if domain has independent CFF
+                └── <domain>_viewer_request.js
 ```
 
 </details>
@@ -152,7 +152,7 @@ cloudflare-to-aws-cdn/
 <details>
 <summary>Deployment order</summary>
 
-Shared policies → Lambda@Edge (if any) → each domain independently → KVS data seeding → DNS cutover. See [Deployment Guide](./docs/deployment-guide.md) for step-by-step instructions.
+ACM certificates → shared policies and functions → each domain independently → KVS data seeding → DNS cutover. See [Deployment Guide](./docs/deployment-guide.md) for step-by-step instructions.
 
 </details>
 
@@ -162,14 +162,14 @@ Shared policies → Lambda@Edge (if any) → each domain independently → KVS d
 - **Design target:** Tested with up to 54 proxied domains per zone. Larger zones should work, because Python scripts process all domains in a single invocation.
 - **One zone per run.** If your backup has multiple domains (normal, `config.example` ships with two), the agent converts them one at a time into separate output directories. No need to re-run the backup.
 - **CFF quota:** Default 100 per account. Content-hash dedup automatically shares identical CFF across domains (e.g., 54 domains → 5 CFF). Only a concern if many domains have unique CFF logic.
-- **KVS quota:** Default 50 per account (soft limit). Content-hash dedup shares identical KVS across domains (e.g., 54 domains → 2 KVS). [Request increase](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html) if still exceeded after dedup.
+- **KVS quota:** Default 200 per account (soft limit). Content-hash dedup shares identical KVS across domains (e.g., 54 domains → 2 KVS). [Request increase](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html) if still exceeded after dedup.
 
 </details>
 
 <details>
 <summary>Expected conversion time</summary>
 
-Conversion time depends on the number of rules/domains. The benchmark uses the included `examples/cloudflare-configs/`: 1 zone, 54 proxied domains, 80+ CDN rules + 20 WAF rules across 12+ rule types. They include regex expressions, OR conditions, geo-based routing, CORS, bulk redirects, inline error pages, and KV store data.
+The benchmark uses the included `examples/cloudflare-configs/`: 1 zone, 54 proxied domains, 80+ CDN rules + 20 WAF rules across 12+ rule types. They include regex expressions, OR conditions, geo-based routing, CORS, bulk redirects, inline error pages, and KV store data.
 
 | Pipeline | Time |
 |----------|------|
@@ -179,9 +179,6 @@ Conversion time depends on the number of rules/domains. The benchmark uses the i
 Where the time goes:
 - **WAF**: The entire Python pipeline finishes in <1 second (zero LLM invocations).
 - **CDN**: All 10 Python stages finish in <1 second total. Fully automated, no user interaction.
-
-Factors that affect conversion time:
-- **Number of domains** does NOT affect performance. Python processes all domains in one invocation.
 
 </details>
 
@@ -219,7 +216,7 @@ Each distribution reads its ARN from a `cert_arn_<san>` Terraform variable. The 
 - **IP sets per account per region**: 100 (soft limit, can request increase via support case)
 - **WebACLs per account per region**: 100 (soft limit)
 
-The pipeline generates 2 WebACLs and uses a rule-group overflow packer to keep each under the 10-rate-based-rule and 50-reference-statement hard limits. The overflow goes into referenced rule groups, whose contents don't count against those caps. In `--force-split` mode, cross-rule IP set deduplication kicks in when inline IP sets exceed 100. The generated deployment README includes a Quota Usage section showing actual consumption vs limits. See [Why CloudFormation](./docs/why-cloudformation.md) for details.
+The pipeline generates 2 WebACLs and uses a rule-group overflow packer to keep each under the 10-rate-based-rule and 50-reference-statement hard limits. The overflow goes into referenced rule groups, whose contents don't count against those caps. In `--force-split` mode, cross-rule IP set deduplication kicks in when inline IP sets exceed 100. `migration-report.html` shows the actual usage under "WebACLs and quotas". See [Why CloudFormation](./docs/why-cloudformation.md) for details.
 
 </details>
 

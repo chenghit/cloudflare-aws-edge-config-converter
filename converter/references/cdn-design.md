@@ -54,7 +54,7 @@ rule's effect to **that behavior**:
 - **Policy** (cache policy / origin-request policy / response-headers policy) —
   for anything expressible as native CloudFront config.
 - **CloudFront Function (CFF)** — viewer-request / viewer-response logic.
-- **Lambda@Edge** — only when CFF can't (e.g. origin override).
+- **Lambda@Edge** — never generated. The report has an origin-response function to add by hand.
 
 Mechanism is the *last* decision, not the first. "It's a header rule" or "it's a
 redirect" does not decide the distribution or the behavior — host-match × path
@@ -108,7 +108,7 @@ model decision instead of guessing; grep within the file for the specifics.
 | Host routing, host-condition stripping, behavior placement, cache rules | `cdn-preprocess.py` |
 | Policy dedup, final IR, warnings and counts (`ir/cdn_summary.json`) | `cdn-finalize.py` |
 | `migration-report.html` | `generate-report.py`, `report_cdn.py`, `report_blocks.py` |
-| Condition/action → CFF & Lambda@Edge JS; CFF↔L@E accessor switch | `cdn-generate-js.py` |
+| Condition/action → CFF JS | `cdn-generate-js.py` |
 | Distribution `main.tf`; **custom ORP attached to every behavior** | `cdn-generate-tf-scaffold.py` |
 | Shared cache/ORP/response-header policies | `cdn-generate-shared-policies.py` |
 | IR structural checks (incl. ORP-header consistency) | `cdn-validate-chunk.py` / `cdn-validate-final.py` |

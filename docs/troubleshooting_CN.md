@@ -8,8 +8,8 @@
 
 **解决方案**：
 1. 看输出里的 `---RESULT---` 块，里面有 `STATUS`、`ACTION` 和 `CONTEXT` 字段
-2. `STATUS: FATAL` 表示不可恢复，根本原因看 `CONTEXT`
-3. `STATUS: ERROR` + `ACTION: FIX` 表示需要你来处理（如缺少输入文件）
+2. `STATUS: FATAL` 或 `STATUS: ERROR` 表示这一步停下来了，原因看 `CONTEXT`
+3. `ACTION: FIX` 表示要先由你处理好，再重新运行（如缺少输入文件）
 4. 编排器混乱时，重启 agent，开一个新会话
 
 ## Agent 未识别请求
@@ -36,12 +36,12 @@
 
 ## 上下文混乱
 
-**问题**：AI 混淆了不同项目或不同规则类型
+**问题**：AI 混淆了不同项目
 
 **解决方案**：
 1. 立即停止当前会话
 2. 开启新会话
-3. 每次只为一个项目转换一种规则类型
+3. 每个会话只转换一个项目
 
 ## CDN Python 脚本报错
 
@@ -85,57 +85,25 @@
 
 ## Lambda@Edge 函数在 Destroy 时无法删除
 
+本工具不生成 Lambda@Edge 函数。只有你自己手动加过，比如用了报告里的默认缓存函数，才会遇到这个问题。
+
 **问题**：`terraform destroy` 报错 `InvalidParameterValueException: Lambda was unable to delete ... because it is a replicated function`
 
-**原因**：CloudFront distribution 删除后，边缘节点上的 Lambda@Edge 副本由 AWS 异步清理。副本全部清理完，Lambda 函数本身才能删除。通常需要 30–60 分钟，偶尔可能需要几个小时。
+**原因**：删除 distribution，或者把函数从 distribution 上解绑后，AWS 会在后台删除边缘节点上的副本。副本删完，函数才能删。通常要几个小时，AWS 文档里没有查看进度的办法。
 
-**解决方案**：
+**解决方案**：等几个小时，再运行 `terraform destroy`。不想等的话，先把函数从 Terraform state 里移除，再销毁其他资源：
 
-1. **等待后重试**（推荐）：等 30–60 分钟后重新执行 `terraform destroy`，副本会自动清理。
+```bash
+cd cloudflare-to-aws-cdn/terraform/domains/<sanitized_domain>
+terraform state rm 'aws_lambda_function.<resource_name>'
+terraform destroy
+```
 
-2. **从 state 中移除，稍后自动清理**：如果不想等：
-   ```bash
-   cd cloudflare-to-aws-cdn/terraform/domains/<sanitized_domain>
+AWS 只删副本。函数本身会一直留在 `us-east-1`，要你自己删：
 
-   # 查看剩余资源
-   terraform state list
-
-   # 从 state 中移除 Lambda 函数（AWS 会在副本清理后自动删除）
-   terraform state rm 'aws_lambda_function.<resource_name>'
-
-   # 销毁剩余资源
-   terraform destroy -auto-approve
-   ```
-   副本清理完成后 Lambda 函数会被 AWS 自动删除，无需手动操作。
-
-3. **检查副本状态**：可以查看副本是否还存在：
-   ```bash
-   aws lambda list-versions-by-function --function-name cfcdn-<sanitized_domain>-origin-response --query 'Versions[?Version!=`$LATEST`].[Version,State]'
-   ```
-
-**注意**：这是 AWS 侧的限制，不是 Terraform 或工具的 bug。在 AWS Console 或 CLI 里手动删除，也会遇到同样的问题。
-
-## Lambda@Edge IAM Role 未被 Destroy
-
-**问题**：`terraform apply` 报错 `EntityAlreadyExists: Role with name cfcdn-<domain>-lambda-edge already exists`，之前已经跑过 `terraform destroy`
-
-**原因**：Lambda@Edge 函数会被复制到 CloudFront 边缘节点。销毁 distribution 后，AWS 异步清理这些副本，可能需要几个小时。副本还在引用 IAM role 时，role 删不掉，`terraform destroy` 这一步就可能失败（静默失败或超时报错）。
-
-**解决方案**：
-1. 把已有 role import 到 Terraform state：
-   ```bash
-   cd cloudflare-to-aws-cdn/terraform/domains/<sanitized_domain>
-   terraform import aws_iam_role.<sanitized_domain>_lambda_edge cfcdn-<sanitized_domain>-lambda-edge
-   ```
-   其中 `<sanitized_domain>` 是 `domains/` 下的目录名（点和横线替换为下划线，例如 `ext.c.letsmakeit.link` 对应 `ext_c_letsmakeit_link`）。
-   然后重新 `terraform apply`。
-2. 或者等几个小时让副本清理完，然后手动删除：
-   ```bash
-   aws iam detach-role-policy --role-name cfcdn-<sanitized_domain>-lambda-edge --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-   aws iam delete-role --role-name cfcdn-<sanitized_domain>-lambda-edge
-   ```
-   然后重新 `terraform apply`。
-
+```bash
+aws lambda delete-function --function-name <function_name> --region us-east-1
+```
 
 ## WAF 规则命中的请求和 Cloudflare 不一样
 
@@ -184,7 +152,7 @@
 
 **问题**：`aws cloudformation delete-stack` 失败，stack 状态变为 `DELETE_FAILED`。一个或多个 WebACL 或 IP set 资源删除失败，报 `ThrottlingException`。
 
-**原因**：WAFv2 API 写操作（包括 `DeleteWebACL`、`DeleteIPSet`）限速是每账号每区域 **1 次/秒**。这是固定限制，不能提升。CloudFormation 并行删除资源时会超过此限制。
+**原因**：WAFv2 API 写操作（包括 `DeleteWebACL`、`DeleteIPSet`）限速是每账号每区域 **1 次/秒**。这是固定限制，不能提升。模板用 `DependsOn` 把同类资源串了起来，CloudFormation 会一个一个处理。旧版工具生成的模板没有这样做，可能会超限。同一账号里有其他工具在调用 WAF API，也可能把额度用完。
 
 **解决方案**：重试删除。第二次只需要删除剩余的 1-2 个资源，不会再触发限流：
 
@@ -194,10 +162,10 @@ aws cloudformation delete-stack \
   --region us-east-1
 ```
 
-如果 stack 卡在 `ROLLBACK_FAILED`（创建失败导致），用 `--retain-resources` 跳过卡住的资源，然后手动删除：
+如果 stack 处于 `ROLLBACK_FAILED`（创建失败导致），也运行上面这条命令。如果状态又变成 `DELETE_FAILED`，重试也没用，就跳过卡住的资源，再手动删除。`--retain-resources` 只对 `DELETE_FAILED` 状态的 stack 有效：
 
 ```bash
-# 先删除 stack，保留卡住的资源
+# 删除 stack，保留卡住的资源
 aws cloudformation delete-stack \
   --stack-name cloudflare-waf-migration \
   --retain-resources StuckResource1 StuckResource2 \
@@ -215,7 +183,7 @@ aws cloudformation delete-stack \
 **真正会 BLOCK 的情况**（常见的）：
 
 1. **某 WebACL 的 WCU 超过 5000 硬上限。** WCU 等于所有规则的成本（按 statement 计算，见[限制](./limitations_CN.md)里的 WCU 上限），加上每个被引用规则组的容量。把规则移到规则组，WCU 也降不下来，规则本身的成本就太高了。
-   - **解决**：在 Cloudflare 里简化这个 WebACL 对应的规则，少用 `contains`/正则字节匹配、text transformation 和 regex-pattern-set 引用，然后重跑。或用 `--force-split` 把部分域名拆到单独部署。
+   - **解决**：在 Cloudflare 里简化这个 WebACL 对应的规则，少用 `contains`/正则字节匹配、text transformation 和 regex-pattern-set 引用，然后重跑。也可以用 `--force-split`，这样每个 WebACL 只放自己域名用得到的规则。
 
 2. **单条规则太复杂，一个规则组装不下**（这条规则自身的引用/WCU 就超过了规则组的上限，没法移进去）。
    - **解决**：在 Cloudflare 里把这条规则拆成几条（例如一条规则用 OR 连了大量 IP 列表，就分到几条规则里），然后重跑。

@@ -2,7 +2,7 @@
 """CDN JS code generator — deterministic Python replacement for Stage 8 LLM.
 
 Reads all domain IRs from ir/final/<hostname>.json and generates CloudFront
-Function JS (viewer_request.js, viewer_response.js) and Lambda@Edge handlers.
+Function JS (viewer_request.js, viewer_response.js).
 
 Performs content-hash dedup: identical CFF content across domains is shared
 via a single CFF resource in terraform/shared/. Per-domain modules reference
@@ -38,6 +38,7 @@ CFF_SIZE_LIMIT = 10240  # 10 KB
 MAX_CFF_NAME = 64       # CloudFront Function name limit
 MAX_CFF_ASSOCIATIONS = 100  # Max distributions per CFF (fixed, not adjustable)
 CFF_PREFIX = "cf-"
+KVS_QUOTA = 200  # default KeyValueStores per account
 
 # Human-intervention guidance emitted in ---RESULT--- when a viewer CFF exceeds
 # the 10 KB limit. The limit is a HARD CloudFront quota (not adjustable via
@@ -1444,29 +1445,6 @@ def generate_viewer_response_js(ir):
 
 
 
-def _generate_origin_response_template(config):
-    """Generate Lambda@Edge origin-response handler from config."""
-    lines = [
-        "'use strict';",
-        "",
-        "exports.handler = async (event, context, callback) => {",
-        "  const response = event.Records[0].cf.response;",
-        "  const request = event.Records[0].cf.request;",
-    ]
-    mappings = config if isinstance(config, list) else config.get("error_mappings", [])
-    for m in mappings:
-        status = m.get("status_code", 500)
-        body = m.get("body", "").replace("'", "\\'").replace("\n", "\\n")
-        content_type = m.get("content_type", "text/html")
-        lines.append(f"  if (response.status === '{status}') {{")
-        lines.append(f"    response.body = '{body}';")
-        lines.append(f"    response.headers['content-type'] = [{{key: 'Content-Type', value: '{content_type}'}}];")
-        lines.append(f"  }}")
-    lines.append("  callback(null, response);")
-    lines.append("};")
-    return "\n".join(lines)
-
-
 def main():
     if len(sys.argv) < 2:
         print("Usage: cdn-generate-js.py <output_dir>", file=sys.stderr)
@@ -1502,8 +1480,7 @@ def main():
         # 10 KB CFF hard limit even after minification, the domain is reported
         # SIZE_EXCEEDED for human intervention — it is NOT silently escalated to
         # L@E. (origin_override therefore always stays in the CFF as
-        # cf.updateRequestOrigin; L@E is used only for genuine ORIGIN events like
-        # the default-cache/custom-error origin-response, handled elsewhere.)
+        # cf.updateRequestOrigin.)
         vr_js = generate_viewer_request_js(ir)
         vr_size = len(vr_js.encode("utf-8"))
         if vr_size > CFF_SIZE_LIMIT:
@@ -1703,7 +1680,7 @@ def main():
         import boto3
         from botocore.exceptions import ClientError
     except ImportError:
-        print("ERROR: boto3 required. Install with: pip install boto3", file=sys.stderr)
+        print("ERROR: boto3 required. Install with: pip install 'boto3[crt]'", file=sys.stderr)
         sys.exit(1)
 
     result = subprocess.run(["terraform", "output", "-raw", "{kvs_tf_id_for_seed}_arn"], capture_output=True, text=True)
@@ -1772,13 +1749,6 @@ if __name__ == "__main__":
             with open(os.path.join(functions_dir, f"{san}_viewer_response.js"), "w") as f:
                 f.write(all_vresp[san])
 
-        le_or = ir.get("metadata", {}).get("lambda_edge", {}).get("origin_response")
-        if le_or:
-            lambda_dir = os.path.join(domain_dir, "lambda")
-            os.makedirs(lambda_dir, exist_ok=True)
-            with open(os.path.join(lambda_dir, "default_cache_origin_response.js"), "w") as f:
-                f.write(_generate_origin_response_template(le_or))
-
         _write_domain_functions_tf(san, config, ir, domain_dir,
                                    kvs_is_shared=(san in shared_kvs_domains),
                                    shared_kvs_name=domain_to_shared_kvs.get(san))
@@ -1814,7 +1784,7 @@ if __name__ == "__main__":
 
     # ── Phase 4: Write manifest ──────────────────────────────────────────────
 
-    # Which functions, KVS and Lambda@Edge each domain uses, for the report.
+    # Which functions and KVS each domain uses, for the report.
     resources = {}
     for san in sorted(all_vr):
         kvs = "none"
@@ -1827,8 +1797,7 @@ if __name__ == "__main__":
             **{ev: (f"shared: {c['name']}" if c.get("mode") == "shared" else c.get("mode", "none"))
                for ev in ("viewer_request", "viewer_response")
                for c in [domain_cff_config.get(san, {}).get(ev, {})]},
-            "kvs": kvs,
-            "lambda_edge": "origin-response" if meta.get("lambda_edge", {}).get("origin_response") else "none"}
+            "kvs": kvs}
 
     manifest = {"resources_per_domain": resources, "shared_functions": [
         {"name": c["name"], "event_type": c["event_type"], "hash": c["hash"],
@@ -1846,7 +1815,7 @@ if __name__ == "__main__":
     # CFF quota check (post-dedup)
     if actual_count > 100:
         print(f"  WARN: CFF count {actual_count} exceeds default quota 100. "
-              f"Contact AWS Support to inquire about increase, or deploy a subset of domains.", file=sys.stderr)
+              f"Request an increase via Service Quotas, or deploy a subset of domains.", file=sys.stderr)
     elif actual_count > 80:
         print(f"  WARN: CFF count {actual_count} approaching default quota 100.", file=sys.stderr)
 
@@ -1856,16 +1825,14 @@ if __name__ == "__main__":
     # happens here), so it must be checked here, NOT counted per-host there.
     kvs_standalone = sum(1 for san in kvs_hashes if san not in shared_kvs_domains)
     kvs_total = len(shared_kvs_groups) + kvs_standalone
-    # KVS-stores-per-account (50) is SOFT but raisable ONLY via an AWS Support
-    # case — it has no Service Quotas console entry (no L- quota code), same as
-    # the CFF-count quota above. Do NOT say "Service Quotas".
+    # KVS-stores-per-account (200, quota L-BB92AA27) is SOFT and raisable via
+    # Service Quotas, same as the CFF-count quota above (L-84F3B695).
     kvs_warn = None
-    if kvs_total > 50:
-        kvs_warn = (f"{kvs_total} KeyValueStores exceed the default quota 50 (SOFT). "
-                    f"Request an increase via an AWS Support case (this quota has no "
-                    f"Service Quotas console entry) before deploying.")
-    elif kvs_total > 40:
-        kvs_warn = f"{kvs_total} KeyValueStores approaching default quota 50 (SOFT)."
+    if kvs_total > KVS_QUOTA:
+        kvs_warn = (f"{kvs_total} KeyValueStores exceed the default quota {KVS_QUOTA} (SOFT). "
+                    f"Request an increase via Service Quotas before deploying.")
+    elif kvs_total > KVS_QUOTA * 0.8:
+        kvs_warn = f"{kvs_total} KeyValueStores approaching default quota {KVS_QUOTA} (SOFT)."
     if kvs_warn:
         print(f"  WARN: {kvs_warn}", file=sys.stderr)
 
@@ -1900,18 +1867,17 @@ if __name__ == "__main__":
     # Tag with QUOTA-RAISE so the final ---RESULT--- carries the same
     # raise-and-proceed signal as cdn-finalize's checks (both are SOFT quotas;
     # the conversion is correct, deploy is only blocked until the quota is
-    # raised). BOTH the CFF-count and KVS-stores quotas are raised via an AWS
-    # Support case, NOT the Service Quotas console.
+    # raised). Both quotas are raised via Service Quotas.
     _extra = list(_summary.get("warnings", []))
     if actual_count > 100:
         _extra.append(f"{QUOTA_RAISE} — CloudFront Functions per account: {actual_count} "
                       f"exceeds the default quota 100 (SOFT). The conversion is correct; "
-                      f"request an increase via AWS Support (not Service Quotas), then "
+                      f"request an increase via Service Quotas, then "
                       f"deploy unchanged (or deploy a subset of domains). Deploy is blocked "
                       f"until raised.")
     if kvs_warn:
         # kvs_warn already describes the SOFT overage; tag it for the agent.
-        _extra.append(f"{QUOTA_RAISE} — {kvs_warn}" if kvs_total > 50 else kvs_warn)
+        _extra.append(f"{QUOTA_RAISE} — {kvs_warn}" if kvs_total > KVS_QUOTA else kvs_warn)
     _summary["warnings"] = _extra
     with open(summary_path, "w") as f:
         json.dump(_summary, f, indent=2, ensure_ascii=False)
@@ -1961,8 +1927,6 @@ def _write_domain_functions_tf(san, config, ir, domain_dir, kvs_is_shared=False,
         for beh in ir.get("cache_behaviors", [])
         for op in beh.get("viewer_response_ops", [])
     )
-    le = ir["metadata"].get("lambda_edge", {})
-    has_le_origin_resp = le.get("origin_response") is not None
 
     lines = []
     w = lines.append
@@ -2032,46 +1996,6 @@ def _write_domain_functions_tf(san, config, ir, domain_dir, kvs_is_shared=False,
     if vresp_arn_expr:
         w(f'  viewer_response_arn = {vresp_arn_expr}')
     w('}')
-
-    if has_le_origin_resp:
-        w('')
-        role_name = cff_name(san, "viewer_request").replace("-req", "-le-role")
-        w(f'resource "aws_iam_role" "{san}_lambda_edge" {{')
-        w(f'  name = "{role_name}"')
-        w(f'  assume_role_policy = jsonencode({{')
-        w(f'    Version = "2012-10-17"')
-        w(f'    Statement = [{{')
-        w(f'      Action = "sts:AssumeRole"')
-        w(f'      Effect = "Allow"')
-        w(f'      Principal = {{ Service = ["lambda.amazonaws.com", "edgelambda.amazonaws.com"] }}')
-        w(f'    }}]')
-        w(f'  }})')
-        w('}')
-        w('')
-        w(f'resource "aws_iam_role_policy_attachment" "{san}_lambda_edge_basic" {{')
-        w(f'  role       = aws_iam_role.{san}_lambda_edge.name')
-        w(f'  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"')
-        w('}')
-
-    if has_le_origin_resp:
-        w('')
-        le_resp_name = cff_name(san, "viewer_request").replace("-req", "-le-oresp")
-        w(f'data "archive_file" "{san}_origin_response_zip" {{')
-        w(f'  type        = "zip"')
-        w(f'  source_file = "${{path.module}}/lambda/default_cache_origin_response.js"')
-        w(f'  output_path = "${{path.module}}/lambda/default_cache_origin_response.zip"')
-        w('}')
-        w('')
-        w(f'resource "aws_lambda_function" "{san}_origin_response" {{')
-        w(f'  provider         = aws.us_east_1')
-        w(f'  filename         = data.archive_file.{san}_origin_response_zip.output_path')
-        w(f'  source_code_hash = data.archive_file.{san}_origin_response_zip.output_base64sha256')
-        w(f'  function_name    = "{le_resp_name}"')
-        w(f'  role             = aws_iam_role.{san}_lambda_edge.arn')
-        w(f'  handler          = "default_cache_origin_response.handler"')
-        w(f'  runtime          = "nodejs20.x"')
-        w(f'  publish          = true')
-        w('}')
 
     ft_path = os.path.join(domain_dir, "functions.tf")
     with open(ft_path, "w") as f:

@@ -1596,8 +1596,8 @@ _csp_line_def = [l for l in _rep_def["warnings"] if "Content-Security-Policy len
 _csp_line_raised = [l for l in _rep_raised["warnings"] if "Content-Security-Policy length" in l]
 check("CSP over default quota -> QUOTA-RAISE warning (default 1783)",
       "\n".join(_csp_line_def), expect_substr="QUOTA-RAISE")
-check("CSP QUOTA-RAISE routes users to AWS Support (not Service Quotas)",
-      "\n".join(_csp_line_def), expect_substr="AWS Support")
+check("CSP QUOTA-RAISE routes users to Service Quotas",
+      "\n".join(_csp_line_def), expect_substr="via Service Quotas")
 check("CSP under a user-declared raised quota -> NO warning",
       "NONE" if not _csp_line_raised else "\n".join(_csp_line_raised), expect_substr="NONE")
 

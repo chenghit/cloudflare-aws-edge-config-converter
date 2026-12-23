@@ -218,8 +218,6 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
     ds = default_beh["distribution_settings"]
     has_s3 = any(o["s3_origin"] for o in origins)
     orp_headers = orp_header_union(ir)
-    le = meta.get("lambda_edge", {})
-    has_le_origin_resp = le.get("origin_response") is not None
     kvs_req = meta.get("kvs_requirements", {})
     has_kvs = any(kvs_req.values())
     custom_errors = meta.get("custom_error_responses", [])
@@ -234,11 +232,6 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
     w('      source  = "hashicorp/aws"')
     w('      version = ">= 6.0"')
     w('    }')
-    if has_le_origin_resp:
-        w('    archive = {')
-        w('      source  = "hashicorp/archive"')
-        w('      version = ">= 2.0"')
-        w('    }')
     w('  }')
     w('}')
     w('')
@@ -391,20 +384,6 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
         w('  ]')
         w('')
 
-    # Default Lambda@Edge associations
-    le_assocs = []
-    if has_le_origin_resp:
-        le_assocs.append(f'    {{ event_type = "origin-response", lambda_arn = aws_lambda_function.{san}_origin_response.qualified_arn, include_body = false }}')
-    # No viewer-event Lambda@Edge: viewer-request/response are CFF-only (a CFF
-    # over 10 KB is reported SIZE_EXCEEDED for human intervention, never auto-
-    # escalated to L@E). Only origin-response L@E (above) is used.
-    if le_assocs:
-        w('  default_lambda_function_associations = [')
-        for la in le_assocs:
-            w(f'{la},')
-        w('  ]')
-        w('')
-
     # Ordered cache behaviors
     if ordered_behs:
         w('  ordered_cache_behaviors = [')
@@ -507,8 +486,6 @@ def generate_functions_tf(ir):
     hostname = ir["metadata"]["hostname"]
     has_vresp = has_viewer_response_ops(ir)
     has_kvs = any(ir["metadata"].get("kvs_requirements", {}).values())
-    le = ir["metadata"].get("lambda_edge", {})
-    has_le_origin_resp = le.get("origin_response") is not None
 
     lines = []
     w = lines.append
@@ -531,47 +508,6 @@ def generate_functions_tf(ir):
         w(f'  publish = true')
         w(f'  code    = file("${{path.module}}/functions/{san}_viewer_response.js")')
         w('}')
-
-    # Lambda@Edge origin-response (deterministic — from IR)
-    if has_le_origin_resp:
-        w('')
-        w(f'# --- Lambda@Edge: origin-response (default cache TTL) ---')
-        w('')
-        w(f'resource "aws_iam_role" "{san}_lambda_edge" {{')
-        w(f'  name = "cfcdn-{san}-lambda-edge"')
-        w(f'  assume_role_policy = jsonencode({{')
-        w(f'    Version = "2012-10-17"')
-        w(f'    Statement = [{{')
-        w(f'      Action = "sts:AssumeRole"')
-        w(f'      Effect = "Allow"')
-        w(f'      Principal = {{')
-        w(f'        Service = ["lambda.amazonaws.com", "edgelambda.amazonaws.com"]')
-        w(f'      }}')
-        w(f'    }}]')
-        w(f'  }})')
-        w(f'}}')
-        w('')
-        w(f'resource "aws_iam_role_policy_attachment" "{san}_lambda_edge_basic" {{')
-        w(f'  role       = aws_iam_role.{san}_lambda_edge.name')
-        w(f'  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"')
-        w(f'}}')
-        w('')
-        w(f'data "archive_file" "{san}_origin_response_zip" {{')
-        w(f'  type        = "zip"')
-        w(f'  source_file = "${{path.module}}/lambda/default_cache_origin_response.js"')
-        w(f'  output_path = "${{path.module}}/lambda/default_cache_origin_response.zip"')
-        w(f'}}')
-        w('')
-        w(f'resource "aws_lambda_function" "{san}_origin_response" {{')
-        w(f'  provider         = aws.us_east_1')
-        w(f'  filename         = data.archive_file.{san}_origin_response_zip.output_path')
-        w(f'  source_code_hash = data.archive_file.{san}_origin_response_zip.output_base64sha256')
-        w(f'  function_name    = "cfcdn-{san}-origin-response"')
-        w(f'  role             = aws_iam_role.{san}_lambda_edge.arn')
-        w(f'  handler          = "default_cache_origin_response.handler"')
-        w(f'  runtime          = "nodejs20.x"')
-        w(f'  publish          = true')
-        w(f'}}')
 
     return "\n".join(lines) + "\n"
 
@@ -607,7 +543,7 @@ def generate_seed_kvs_script(ir):
 """Seed KVS data for {ir["metadata"]["hostname"]}.
 
 Run after 'terraform apply' to populate the KeyValueStore.
-Requires: boto3 (pip install boto3), AWS credentials configured.
+Requires: boto3 (pip install 'boto3[crt]'), AWS credentials configured.
 
 Usage:
     python3 seed-kvs.py
@@ -629,7 +565,7 @@ def main():
         import boto3
         from botocore.exceptions import ClientError
     except ImportError:
-        print("ERROR: boto3 required. Install with: pip install boto3", file=sys.stderr)
+        print("ERROR: boto3 required. Install with: pip install 'boto3[crt]'", file=sys.stderr)
         sys.exit(1)
 
     kvs_arn = get_kvs_arn()
