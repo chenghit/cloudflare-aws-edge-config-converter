@@ -241,6 +241,26 @@
         "last_updated": "2024-07-19T10:23:23.732281Z",
         "ref": "3261962ea300f8e0ebb8f985758a7e2d",
         "version": "5"
+      },
+      {
+        "action": "block",
+        "description": "login-block-client-fingerprint",
+        "enabled": true,
+        "expression": "(http.host eq \"www.example.com\" and http.request.uri.path eq \"/api/account/login/options\" and cf.bot_management.ja3_hash eq \"0123456789abcdef0123456789abcdef\") or (http.host eq \"www.example.com\" and http.request.uri.path eq \"/api/account/login/options\" and cf.bot_management.ja4 eq \"t13d1516h2_0123456789ab_0123456789ab\") or (http.host eq \"www.example.com\" and http.request.uri.path eq \"/api/account/login/options\" and cf.bot_management.ja4 eq \"t13d1516h2_0123456789ab_ba9876543210\")",
+        "id": "000000000000000000000000000000d0",
+        "last_updated": "2026-04-18T07:10:00Z",
+        "ref": "000000000000000000000000000000d0",
+        "version": "1"
+      },
+      {
+        "action": "block",
+        "description": "partner-callback-block-path-bypass",
+        "enabled": true,
+        "expression": "(\n  lower(http.host) in {\"ext.example.com\" \"ext.example.com.\"}\n  and not (ip.src in $partner_callback_ip)\n  and\n  (\n    lower(url_decode(http.request.uri.path, \"r\")) matches r\"^[/\\\\]+pay(;[^/\\\\]*)?[/\\\\]+partner(;[^/\\\\]*)?[/\\\\]+((v2|v3)(;[^/\\\\]*)?[/\\\\]+order|v1(;[^/\\\\]*)?[/\\\\]+create|quote)([/\\\\;]|$)\"\n    or\n    lower(url_decode(raw.http.request.uri.path, \"r\")) matches r\"^[/\\\\]+pay(;[^/\\\\]*)?[/\\\\]+partner(;[^/\\\\]*)?[/\\\\]+((v2|v3)(;[^/\\\\]*)?[/\\\\]+refund|v1(;[^/\\\\]*)?[/\\\\]+cancel|query)([/\\\\;]|$)\"\n  )\n)",
+        "id": "000000000000000000000000000000d1",
+        "last_updated": "2026-04-18T07:10:00Z",
+        "ref": "000000000000000000000000000000d1",
+        "version": "1"
       }
     ],
     "source": "firewall_custom",

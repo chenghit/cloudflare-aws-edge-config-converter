@@ -19,6 +19,7 @@ The converter used to guess when it met a condition it could not convert, and st
 - A pattern that also matches an empty value, such as `^$`, matches requests without the header, as on Cloudflare. A pattern that matches everything, such as `.*`, becomes a match-all condition, because AWS rejects it at deployment.
 - The expression `true` is converted. Extra brackets such as `a and (b and c)` no longer stop the run.
 - The WCU calculation charges a shared transformation chain once per container, and the generator removes duplicate conditions. In the example configuration the larger WebACL went from 2,005 to 1,716 WCU.
+- The example configuration has two more custom rules: one matches JA3 and JA4 fingerprints, the other blocks encoded path variants for clients outside an IP list. They add 47 WCU.
 - New `test/test_waf_semantics.py` compares the Cloudflare and AWS result of every supported field and operator on sample requests.
 
 ### One report instead of scattered Markdown files
