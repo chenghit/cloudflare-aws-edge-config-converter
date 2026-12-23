@@ -2,40 +2,40 @@
 
 # 为什么 WAF 用 CloudFormation 而不是 Terraform？
 
-WAF pipeline 生成的是 CloudFormation JSON 模板，而不是 Terraform HCL。这是刻意的选择，不是限制。
+WAF pipeline 生成 CloudFormation JSON 模板，不生成 Terraform HCL。这是刻意的选择，不是限制。
 
 ## Terraform Provider 一个修不了的 Bug
 
-Terraform AWS provider 对 WAFv2 的 statement 嵌套硬编码了 **3 层限制**（[hashicorp/terraform-provider-aws#14377](https://github.com/hashicorp/terraform-provider-aws/issues/14377)）。这个 issue 从 **2020 年 7 月**开到现在，至今未修复。
+Terraform AWS provider 对 WAFv2 的 statement 嵌套硬编码了 3 层限制（[hashicorp/terraform-provider-aws#14377](https://github.com/hashicorp/terraform-provider-aws/issues/14377)）。这个 issue 从 2020 年 7 月开到现在，至今未修复。
 
-AWS WAF API 本身没有这个限制——[文档明确说明](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statements-logical.html)语句可以嵌套到任意深度。限制完全来自 Terraform provider 的 schema。
+AWS WAF API 本身没有这个限制，[文档明确说明](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statements-logical.html)语句可以嵌套到任意深度。限制完全来自 Terraform provider 的 schema。
 
 ### 为什么 HashiCorp 修不了
 
-根因在 **Terraform Core**，不在 AWS provider。Terraform 的 schema 系统使用静态类型，不支持递归类型定义。为了表示 WAFv2 递归的 `Statement` 结构，provider 必须手动展开每一层嵌套。展开 3 层已经产生了巨大的 schema 对象，导致严重的性能问题（[#14062](https://github.com/hashicorp/terraform-provider-aws/issues/14062)）。每增加一层，性能指数级恶化。
+根因在 Terraform Core，不在 AWS provider。Terraform 的 schema 系统用静态类型，不支持递归类型定义。WAFv2 的 `Statement` 是递归结构，provider 只能手动把每一层嵌套都展开。展开到 3 层，schema 对象就已经非常大，性能严重下降（[#14062](https://github.com/hashicorp/terraform-provider-aws/issues/14062)）。每增加一层，性能指数级恶化。
 
-HashiCorp 维护者在 [2024 年 10 月确认](https://github.com/hashicorp/terraform-provider-aws/issues/14377#issuecomment-2447427051)：上游 Terraform Core 问题"短期内不太可能解决"，嵌套超过 3 层会导致"数小时"的处理时间。
+HashiCorp 维护者在 [2024 年 10 月确认](https://github.com/hashicorp/terraform-provider-aws/issues/14377#issuecomment-2447427051)：上游 Terraform Core 问题"短期内不太可能解决"，嵌套超过 3 层，处理时间会长达"数小时"。
 
 ### 什么时候会触发限制
 
-3 层限制在真实 WAF 规则中很容易触发：
+真实的 WAF 规则很容易碰到 3 层限制：
 
-- **带 scope-down 的 Skip 规则**：一条 `AND(条件A, 条件B)` 的规则被包裹成 `AND(NOT(label_match), 原始AND)` 来实现 scope-down——这就是 AND 嵌套 AND，Terraform 直接拒绝。
-- **Rate-based 规则**：`rate_based > scope_down > AND(NOT(label_match), 原始条件)` 在原始条件加入任何嵌套之前就已经 3 层了。
-- **复杂表达式**：`(A OR B) AND (C OR D)` 本身就是 3 层。加上 scope-down 就超过 4 层。
+- 带 scope-down 的 Skip 规则：为了实现 scope-down，`AND(条件A, 条件B)` 外面要再包一层，变成 `AND(NOT(label_match), 原始AND)`。这就是 AND 嵌套 AND，Terraform 直接拒绝。
+- Rate-based 规则：`rate_based > scope_down > AND(NOT(label_match), 原始条件)` 已经是 3 层，原始条件自己的嵌套还没算进去。
+- 复杂表达式：`(A OR B) AND (C OR D)` 本身就是 3 层。加上 scope-down 就超过 4 层。
 
-这个错误只在 `terraform apply` 时才会出现——`terraform validate` 检查不出来。
+这个错误到 `terraform apply` 时才会出现，`terraform validate` 检查不出来。
 
 ## `rule_json` Workaround 呢？
 
-Terraform provider v5.61.0（2024 年 7 月）加了 `rule_json` 属性作为变通方案——可以传入原始 JSON 字符串绕过 schema 嵌套限制。
+Terraform provider v5.61.0（2024 年 7 月）加了 `rule_json` 属性作为变通方案，可以直接传原始 JSON 字符串，绕过 schema 的嵌套限制。
 
-这解决了嵌套问题，但引入了更严重的问题：**没有 drift detection**。Terraform 无法检查或比较 JSON 内容，所以：
+嵌套问题解决了，却带来一个更严重的问题：没有 drift detection。Terraform 无法检查或比较 JSON 内容，结果是：
 
 - 有人在 AWS Console 改了 WAF 规则 → `terraform plan` 看不到差异 → 改动悄悄保留
 - 你更新了 `.tf` 文件中的 JSON → Terraform 可能检测不到变化 → 必须手动 `taint` 或 `replace` 资源
 
-对安全规则来说，静默 drift 是不可接受的。一条 WAF 规则被悄悄禁用或修改，可能意味着应用在没有任何人知道的情况下失去了防护。
+对安全规则来说，静默 drift 是不可接受的。一条 WAF 规则被悄悄禁用或修改，应用可能已经失去防护，却没有任何人知道。
 
 正如一位用户[所说](https://github.com/hashicorp/terraform-provider-aws/issues/14377#issuecomment-2461405840)：*"raw_json is not a practical workaround, since no drift for it, the terraform loses its meaning!"*
 
@@ -49,11 +49,11 @@ Terraform provider v5.61.0（2024 年 7 月）加了 `rule_json` 属性作为变
 | 更新/回滚 | 可能部分 apply | 可能部分 apply | ✅ 原子操作（失败自动回滚） |
 | 安装要求 | Terraform + ~300MB provider 下载 | 同左 | AWS CLI（大多数系统预装） |
 
-CloudFormation 还支持直接在 AWS Console 部署——上传 JSON 文件点击部署即可，不需要安装任何 CLI。
+CloudFormation 还支持直接在 AWS Console 部署：上传 JSON 文件，点击部署即可，不需要安装任何 CLI。
 
 ## 不只是修复嵌套问题
 
-切换到 CloudFormation 是更大架构变更的一部分。整个 WAF pipeline 现在是**确定性 Python**，零 LLM 调用：
+切换到 CloudFormation 属于一次更大的架构变更。整个 WAF pipeline 现在是确定性 Python，零 LLM 调用：
 
 | | 旧 pipeline | 新 pipeline |
 |---|---|---|
@@ -69,10 +69,12 @@ CloudFormation 还支持直接在 AWS Console 部署——上传 JSON 文件点�
 
 ## CDN Pipeline 仍然使用 Terraform
 
-CDN pipeline（CloudFront 分发、缓存策略、CloudFront Functions）继续生成 Terraform。CloudFront 资源没有递归嵌套问题，而且 Terraform 的模块系统对管理按域名划分的 CloudFront 分发和共享策略确实很有用。
+CDN pipeline（CloudFront 分发、缓存策略、CloudFront Functions）继续生成 Terraform。CloudFront 资源没有递归嵌套问题。每个域名一个 CloudFront 分发，策略共享，用 Terraform 的模块系统来管理确实很有用。
 
 ## 适配 AWS 的 WebACL 硬上限
 
-AWS 对每个 WebACL 强制两个不可调整的上限（Service Quotas、Support 都无法提高）：**10 条速率规则**和 **50 条引用语句**（IP set + regex set + rule group + 托管规则组引用都计入）。与其按代理域名拆分 WebACL（100 个域名 → 100 个 WebACL），pipeline 使用 **rule-group overflow packer**：把超出的速率规则和 IP set 引用移入被引用的自定义 rule group，从而绕开这两个上限（一个 rule group 最多 4 条速率规则、50 条引用，而整个 rule group 只算 WebACL 的 1 条引用）。Cloudflare 的固定阶段顺序（custom → rate → managed）和 label 语义都被保留——当规则跨越 WebACL↔rule-group 边界移动时，每个 `LabelMatchStatement` 都会被改写成正确的 bare/fully-qualified 形式。因此即使配置引用远超 50 个 IP set，默认输出仍是稳定的 **2 个 WebACL**。
+AWS 对每个 WebACL 有两个硬上限：10 条速率规则和 50 条引用语句（IP set + regex set + rule group + 托管规则组引用都计入）。这两个上限不可调整，Service Quotas、Support 都无法提高。如果按代理域名拆分 WebACL，100 个域名就要 100 个 WebACL。Pipeline 没有这样做，用的是 rule-group overflow packer：超出的速率规则和 IP set 引用移到自定义 rule group，再由 WebACL 引用，这样就绕开了两个上限。一个 rule group 最多放 4 条速率规则、50 条引用，整个 rule group 只算 WebACL 的 1 条引用。
 
-`--force-split`（每个代理域名一个 WebACL，剥离 host 条件）仍可按需使用，它同样走这个 packer。生成的部署手册包含 Quota Usage 表格，显示每个 WebACL 的实际引用数。只有当某 WebACL 的 WCU 超过 5000 硬上限、或单条规则复杂到无法装入一个 rule group 时才无法部署——此时报告 `STATUS: BLOCKED`。
+Cloudflare 的固定阶段顺序（custom → rate → managed）和 label 语义都会保留。规则跨 WebACL↔rule-group 边界移动时，每个 `LabelMatchStatement` 都会改写成正确的 bare/fully-qualified 形式。所以配置引用的 IP set 就算远超 50 个，默认输出仍是稳定的 2 个 WebACL。
+
+`--force-split`（每个代理域名一个 WebACL，剥离 host 条件）仍可按需使用，它同样走这个 packer。生成的部署手册包含 Quota Usage 表格，显示每个 WebACL 的实际引用数。只有两种情况无法部署：某个 WebACL 的 WCU 超过 5000 硬上限，或单条规则复杂到一个 rule group 装不下。这时会报告 `STATUS: BLOCKED`。

@@ -7,10 +7,10 @@
 **问题**：Pipeline 脚本执行失败
 
 **解决方案**：
-1. 检查输出中的 `---RESULT---` 块——包含 `STATUS`、`ACTION` 和 `CONTEXT` 字段
-2. `STATUS: FATAL` 表示不可恢复——查看 `CONTEXT` 了解根本原因
-3. `STATUS: ERROR` + `ACTION: FIX` 表示需要用户操作（如缺少输入文件）
-4. 重启你的 agent：如果编排器混乱，启动一个新会话
+1. 看输出里的 `---RESULT---` 块，里面有 `STATUS`、`ACTION` 和 `CONTEXT` 字段
+2. `STATUS: FATAL` 表示不可恢复，根本原因看 `CONTEXT`
+3. `STATUS: ERROR` + `ACTION: FIX` 表示需要你来处理（如缺少输入文件）
+4. 编排器混乱时，重启 agent，开一个新会话
 
 ## Agent 未识别请求
 
@@ -52,10 +52,10 @@
 - `cdn-validate-chunk.py` 报告某些域名 FAIL
 - `cdn-finalize.py` 或 `cdn-validate-final.py` 报错退出
 
-> **手动运行脚本？** 脚本不在你的 `PATH` 里——用克隆路径调用（例如 `python3 /path/to/clone/converter/scripts/cdn-preprocess.py`），并在输出所在的工作目录下运行，这样 `cloudflare-to-aws-cdn` 这类相对输出路径才能正确解析。下面的命令为简洁起见用了裸文件名。
+> **手动运行脚本？** 脚本不在 `PATH` 里，要用克隆路径调用（例如 `python3 /path/to/clone/converter/scripts/cdn-preprocess.py`）。运行时要在输出所在的工作目录下，否则 `cloudflare-to-aws-cdn` 这类相对输出路径会找不到。下面为了简洁，命令只写文件名。
 
 **解决方案**：
-1. 查看错误输出——Python 脚本会在 stderr 打印具体错误信息
+1. 查看错误输出，Python 脚本会在 stderr 打印具体错误信息
 2. 预处理失败：查看 `cloudflare-to-aws-cdn/ir/accumulator/<domain>.error.json`
 3. 校验失败：查看 `cloudflare-to-aws-cdn/ir/validation/chunk/<domain>-v1.json` 或 `final/<domain>-v2.json`
 4. 常见原因：
@@ -68,15 +68,15 @@
 
 **问题**：脚本中止并报 `ERROR: <file> found under multiple zones: [...]`
 
-**原因**：config 路径指向的备份包含多个 zone（多个域名）。脚本每次只处理一个 zone，所以拒绝猜测你想转哪个。
+**原因**：config 路径指向的备份包含多个 zone（多个域名）。脚本每次只处理一个 zone，不会去猜你想转哪个。
 
-**解决**：多域名备份出现这个是正常的——不需要重新备份。逐个 zone 转换：让 pipeline 指向一个只暴露目标 zone + 共享 `account/` 目录的路径。如果你通过 agent 操作，它会自动处理（构建单 zone 视图，把每个 zone 转换到各自的输出目录）。如果手动跑脚本，创建一个临时目录，用符号链接指向那一个 zone 文件夹和 `account/`，把它作为 config 路径传入。
+**解决方案**：多域名备份报这个错是正常的，不需要重新备份。zone 要逐个转换：给 pipeline 的目录里，只放目标 zone 和共享的 `account/` 目录。用 agent 操作时，它会自动处理：为每个 zone 构建单独的视图，再转换到各自的输出目录。手动跑脚本时，先建一个临时目录，在里面用符号链接指向目标 zone 文件夹和 `account/`，再把这个临时目录作为 config 路径传入。
 
 ## CloudFront Console 无法编辑 Cache Behavior
 
 **问题**：在 CloudFront console 点击某个 cache behavior 时显示 "Your CloudFront distribution behavior configuration page failed to load"
 
-**原因**：Distribution 状态还是 `InProgress`（正在部署到边缘节点）。部署完成前 console 无法加载 behavior 编辑页面。
+**原因**：Distribution 状态还是 `InProgress`（正在部署到边缘节点）。部署完成前，console 打不开 behavior 编辑页面。
 
 **解决方案**：
 1. 检查 distribution 状态：`aws cloudfront get-distribution --id <DIST_ID> --query 'Distribution.Status'`
@@ -87,7 +87,7 @@
 
 **问题**：`terraform destroy` 报错 `InvalidParameterValueException: Lambda was unable to delete ... because it is a replicated function`
 
-**原因**：CloudFront distribution 删除后，边缘节点上的 Lambda@Edge 副本由 AWS 异步清理。在所有副本清理完之前，Lambda 函数本身无法删除。通常需要 30–60 分钟，偶尔可能需要几个小时。
+**原因**：CloudFront distribution 删除后，边缘节点上的 Lambda@Edge 副本由 AWS 异步清理。副本全部清理完，Lambda 函数本身才能删除。通常需要 30–60 分钟，偶尔可能需要几个小时。
 
 **解决方案**：
 
@@ -113,13 +113,13 @@
    aws lambda list-versions-by-function --function-name cfcdn-<sanitized_domain>-origin-response --query 'Versions[?Version!=`$LATEST`].[Version,State]'
    ```
 
-**注意**：这是 AWS 侧的限制，不是 Terraform 或工具的 bug。通过 AWS Console 或 CLI 手动删除也会遇到同样的问题。
+**注意**：这是 AWS 侧的限制，不是 Terraform 或工具的 bug。在 AWS Console 或 CLI 里手动删除，也会遇到同样的问题。
 
 ## Lambda@Edge IAM Role 未被 Destroy
 
 **问题**：`terraform apply` 报错 `EntityAlreadyExists: Role with name cfcdn-<domain>-lambda-edge already exists`，之前已经跑过 `terraform destroy`
 
-**原因**：Lambda@Edge 函数会被复制到 CloudFront 边缘节点。销毁 distribution 后，AWS 异步清理这些副本——可能需要几个小时。副本存在期间 IAM role 无法删除，所以 `terraform destroy` 可能删除 role 失败（静默失败或超时报错）。
+**原因**：Lambda@Edge 函数会被复制到 CloudFront 边缘节点。销毁 distribution 后，AWS 异步清理这些副本，可能需要几个小时。副本还在引用 IAM role 时，role 删不掉，`terraform destroy` 这一步就可能失败（静默失败或超时报错）。
 
 **解决方案**：
 1. 把已有 role import 到 Terraform state：
@@ -143,15 +143,15 @@
 
 **原因**：多半是这条规则只转换了一部分。有些 Cloudflare 字段 AWS WAF 没法匹配，转换器删掉了用到它们的条件。
 
-**解决办法**：打开 `migration-report.html`，在 "Partly converted rules" 里找这条规则，表里有删掉的字段和原始表达式。具体影响见[部分转换的规则](./limitations_CN.md#部分转换的规则)。先把规则改成 Count，再补上替代方案，比如加一个托管规则组。如果这里没有，再看 "Converted rules with small differences"。
+**解决方案**：打开 `migration-report.html`，在 "Partly converted rules" 里找这条规则，表里有删掉的字段和原始表达式。具体影响见[部分转换的规则](./limitations_CN.md#部分转换的规则)。先把规则改成 Count，再补上替代方案，比如加一个托管规则组。如果这里没有，再看 "Converted rules with small differences"。
 
 ## WAF CloudFormation "重复资源"错误
 
 **问题**：`aws cloudformation deploy` 失败，报错 `some resource in your request is a duplicate of an existing one`
 
-**原因**：之前的 CloudFormation stack 部署失败并回滚，但部分资源（IP sets、WebACLs）没有完全清理。CloudFormation 无法创建同名 + 同 Scope 的资源。
+**原因**：之前的 CloudFormation stack 部署失败并回滚，但部分资源（IP sets、WebACLs）没有完全清理。Name 和 Scope 都相同的资源，CloudFormation 无法重复创建。
 
-**解决方法**：
+**解决方案**：
 
 1. 删除失败的 stack：
    ```bash
@@ -184,7 +184,7 @@
 
 **问题**：`aws cloudformation delete-stack` 失败，stack 状态变为 `DELETE_FAILED`。一个或多个 WebACL 或 IP set 资源删除失败，报 `ThrottlingException`。
 
-**原因**：WAFv2 API 写操作（包括 `DeleteWebACL`、`DeleteIPSet`）限速为每账号每区域 **1 次/秒**，这是固定限制，不可提升。CloudFormation 并行删除资源时会超过此限制。
+**原因**：WAFv2 API 写操作（包括 `DeleteWebACL`、`DeleteIPSet`）限速是每账号每区域 **1 次/秒**。这是固定限制，不能提升。CloudFormation 并行删除资源时会超过此限制。
 
 **解决方案**：重试删除。第二次只需要删除剩余的 1-2 个资源，不会再触发限流：
 
@@ -208,20 +208,20 @@ aws cloudformation delete-stack \
 
 ## STATUS: BLOCKED — 某个 WebACL 超过 AWS 硬上限
 
-**问题**：生成步骤报告 `STATUS: BLOCKED` 并带有 `BLOCKED_ITEMS`。模板仍会写出（供检查），但它会在**部署时被拒绝**，不能照原样部署。
+**问题**：生成步骤报告 `STATUS: BLOCKED` 并带有 `BLOCKED_ITEMS`。模板仍会写出，供你检查，但**部署时会被拒绝**，不能照原样部署。
 
-**关于 50 引用 / 10 速率规则上限**：这两项很少会导致 BLOCKED。rule-group overflow packer 会自动把超出的 IP set 引用和速率规则移入被引用的 rule group，而 rule group 内的引用不计入 WebACL 的 10 速率规则 / 50 引用上限（整个 rule group 只算 WebACL 的 1 条引用）。它还会把 label key 改写成正确的跨容器形式，并重新计算每个 rule group 的 WCU。所以过去需要 per-host 拆分的配置，现在能装进默认的 2 个 WebACL。旧文档里那个「引用超 50 → `--force-split` 回退」已不存在。
+**关于 50 引用 / 10 速率规则上限**：这两项很少会导致 BLOCKED。rule-group overflow packer 会自动把超出的 IP set 引用和速率规则移到规则组（rule group），再由 WebACL 引用。规则组里的这些引用和速率规则不计入 WebACL 的 10 速率规则 / 50 引用上限，每个规则组只算 WebACL 的 1 条引用。packer 还会把 label key 改写成正确的跨容器形式，并重新计算每个规则组的 WCU。过去要按域名拆分 WebACL 的配置，现在默认的 2 个 WebACL 就装得下。旧文档里写的“引用超 50 → `--force-split` 回退”已经不存在了。
 
 **真正会 BLOCK 的情况**（常见的）：
 
-1. **某 WebACL 的 WCU 超过 5000 硬上限。** WCU 是每条规则的成本（按 statement 计算——见 [限制](./limitations_CN.md) 里的 WCU 上限）加上每个被引用 rule group 的容量之和。这无法靠打包降低——规则本身就是太贵了。
-   - **解决**：简化该 WebACL 的源 Cloudflare 规则——减少 `contains`/正则字节匹配、减少 text transformation、减少 regex-pattern-set 引用——然后重跑。或用 `--force-split` 把部分域名拆到单独部署。
+1. **某 WebACL 的 WCU 超过 5000 硬上限。** WCU 等于所有规则的成本（按 statement 计算，见[限制](./limitations_CN.md)里的 WCU 上限），加上每个被引用规则组的容量。把规则移到规则组，WCU 也降不下来，规则本身的成本就太高了。
+   - **解决**：在 Cloudflare 里简化这个 WebACL 对应的规则，少用 `contains`/正则字节匹配、text transformation 和 regex-pattern-set 引用，然后重跑。或用 `--force-split` 把部分域名拆到单独部署。
 
-2. **单条规则复杂到无法装入一个 rule group**（某条规则自身的引用/WCU 超过一个 rule group 的上限，无法被移入）。
-   - **解决**：在 Cloudflare 里拆分那一条规则（例如把一个巨大的 IP 列表 OR 拆成几条规则），然后重跑。
+2. **单条规则太复杂，一个规则组装不下**（这条规则自身的引用/WCU 就超过了规则组的上限，没法移进去）。
+   - **解决**：在 Cloudflare 里把这条规则拆成几条（例如一条规则用 OR 连了大量 IP 列表，就分到几条规则里），然后重跑。
 
-（极少数情况下，某个 WebACL 引用了极多不同的 IP set，packer 会报告「cannot peel enough rules to fit direct caps」——解决办法相同：减少该 host 的规则/引用数量。）
+（极少数情况下，某个 WebACL 引用了极多不同的 IP set，packer 也可能报告“cannot peel enough rules to fit direct caps”。解决办法一样：减少这个 host 的规则/引用数量。）
 
-`BLOCKED_ITEMS` 会指明具体的 WebACL/规则和原因。修复源配置后重跑 pipeline——不要手改模板。
+`BLOCKED_ITEMS` 会指明具体的 WebACL/规则和原因。修复源配置后重跑 pipeline，不要手改模板。
 
-**部署前可选的 WCU 核对**：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会对每个 rule group 调用 AWS `CheckCapacity`，若 AWS 算出的数不同则修正声明的 `Capacity`（只改这个整数，绝不改规则逻辑）。报告里的 WCU 是本地算的，没有 profile 可以跳过这一步。
+**部署前可选的 WCU 核对**：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会对每个规则组调用 AWS `CheckCapacity`。AWS 算出的数如果不一样，脚本会修正声明的 `Capacity`。它只改这个整数，绝不改规则逻辑。报告里的 WCU 是本地算的，没有 profile 可以跳过这一步。

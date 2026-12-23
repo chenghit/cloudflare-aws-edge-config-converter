@@ -28,7 +28,7 @@ A template over 1 MB is split into `waf-cloudformation-ipsets.json` and one or m
 
 ### WAF deployment
 
-WAF uses CloudFormation — one command deploys everything:
+WAF uses CloudFormation. One command deploys everything:
 
 ```bash
 cd cloudflare-to-aws-waf
@@ -39,17 +39,17 @@ aws cloudformation deploy \
 ```
 
 The template contains all IP sets, two Web ACLs (website + API/file), and
-managed rule groups. CloudFormation handles resource ordering automatically.
+managed rule groups. CloudFormation creates the resources in the right order.
 
 ### WAF notes
 
 - WAF resources with `Scope: CLOUDFRONT` must be in `us-east-1`.
-- **Default: two Web ACLs** — `waf-website` (search engine labeling + Anti-DDoS challenge + always-on challenge) and `waf-api-file` (Anti-DDoS challenge disabled, block sensitivity MEDIUM). A rule-group overflow packer keeps each WebACL under AWS's hard per-WebACL caps (10 rate-based rules, 50 reference statements) by moving overflow into referenced rule groups — so exceeding 50 references no longer forces a per-host split.
-- **`--force-split`** generates one WebACL per proxied domain if you want it for other reasons; it uses the same packer.
-- If a WebACL would exceed the 5000-WCU hard cap, or a single rule is too complex to fit one rule group, the generator still writes the template but reports `STATUS: BLOCKED` — do **not** deploy it; simplify the offending rules and re-run.
-- **Optional pre-deploy check**: `python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` reconciles each rule group's declared `Capacity` against AWS `CheckCapacity`. The WCU numbers come from a local calculation, so run this check if you have a profile. Without one, deploy as-is.
-- All managed rules use Count mode for initial monitoring. Switch to Block after
-  validating no false positives.
+- By default you get two Web ACLs: `waf-website` (search engine labeling + Anti-DDoS challenge + always-on challenge) and `waf-api-file` (Anti-DDoS challenge disabled, block sensitivity MEDIUM). AWS has hard caps per WebACL: 10 rate-based rules and 50 reference statements. To keep each WebACL under them, the generator moves the overflow rules into rule groups that the WebACL references. Exceeding 50 references no longer forces one WebACL per domain.
+- `--force-split` generates one WebACL per proxied domain if you want that for other reasons. It moves overflow rules into rule groups in the same way.
+- If a WebACL would exceed the 5000-WCU hard cap, or a single rule is too complex to fit one rule group, the generator still writes the template but reports `STATUS: BLOCKED`. Do **not** deploy it. Simplify the offending rules and re-run.
+- Optional pre-deploy check: `python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` compares each rule group's declared `Capacity` with AWS `CheckCapacity`. The WCU numbers come from a local calculation, so run this check if you have a profile. Without one, deploy as-is.
+- All managed rules start in Count mode for monitoring. Switch to Block after you
+  confirm there are no false positives.
 - To protect a distribution, put the WebACL ARN into `web_acl_id` in the `module` block of the domain's `main.tf`.
   The report has commands for this. `aws wafv2 associate-web-acl` does not support CloudFront.
 - The report lists the rules that were converted only in part or not at all. Read
@@ -99,7 +99,7 @@ terraform apply
 
 This creates all deduplicated CloudFront cache policies, origin request policies,
 and response headers policies. Domain modules look up these policies by name
-using `data` sources — they must exist before any domain is deployed.
+using `data` sources, so they must exist before you deploy any domain.
 
 #### Step 2: Deploy each domain
 
@@ -112,16 +112,17 @@ terraform plan    # Review: check origins, cache policies, function associations
 terraform apply
 ```
 
-Repeat for each domain. Domains are independent — deploying or changing one
-does not affect others.
+Repeat for each domain. Deploying or changing one domain does not affect the
+others.
 
 The Lambda@Edge origin-response function (for the default cache-behavior TTL) is
-fully automated — the scaffold generates the IAM role, archive, Lambda function,
-and `qualified_arn` reference in `main.tf`. No manual ARN replacement needed.
-That is the only Lambda@Edge this tool emits: there is no origin-request
-function and no viewer-event Lambda@Edge — viewer logic is CloudFront-Functions
--only, and a CFF over the 10 KB limit is reported `SIZE_EXCEEDED` for you to
-simplify or split the rules, never split to Lambda@Edge.
+fully automated. The scaffold generates the IAM role, archive, Lambda function,
+and `qualified_arn` reference in `main.tf`, so you don't replace any ARN by hand.
+That is the only Lambda@Edge this tool emits. There is no origin-request
+function and no viewer-event Lambda@Edge. Viewer logic runs only in CloudFront
+Functions (CFF). A CFF over the 10 KB limit is reported as `SIZE_EXCEEDED`, and you
+simplify or split the Cloudflare rules. The tool never moves that logic to
+Lambda@Edge.
 
 #### Step 3: Seed KVS data (if any)
 
@@ -163,19 +164,20 @@ After verifying each CloudFront distribution is working:
 
 ### CDN notes
 
-- **Review `migration-report.html`** before deploying. It lists everything that
+- Review `migration-report.html` before deploying. It lists everything that
   was not converted or behaves differently.
-- **The `ir/` directory is for debugging only.** You don't need it for
+- The `ir/` directory is for debugging only. You don't need it for
   deployment. It contains the intermediate representation and validation
   reports used during conversion.
 - **The shared module (`modules/cloudfront_distribution/`) should not be
-  edited.** It's a generic wrapper — all domain-specific configuration is in
+  edited.** It's a generic wrapper. All domain-specific configuration is in
   each domain's `main.tf`.
 - **CloudFront Functions have a hard 10KB size limit.** If a function exceeds
-  this even after minification, the whole domain is reported `SIZE_EXCEEDED` for
-  human intervention — the tool does not split viewer logic to Lambda@Edge
-  (viewer events are CloudFront-Functions-only). Simplify or split the Cloudflare
-  rules for that host, or drop rules that can't fit.
+  this even after minification, the whole domain is reported as `SIZE_EXCEEDED`
+  and you have to fix it by hand. The tool does not move viewer logic to
+  Lambda@Edge, because it handles viewer events only with CloudFront Functions.
+  Simplify or split the Cloudflare rules for that host, or drop rules that can't
+  fit.
 - **CloudFront KVS has a default quota of 50 stores per account.** If you have
   more than 50 domains using bulk redirects, [request a quota increase](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)
   before deploying.

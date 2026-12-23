@@ -17,7 +17,7 @@ CDN pipeline 把以下 Cloudflare 规则类型转换为 CloudFront 等价物：
 | Bulk Redirects | KVS + CloudFront Functions |
 | Request Header Transform | CloudFront Functions + Origin Request Policy |
 | Cache Rules（TTL / cache key） | Cache behaviors 上的 cache policies |
-| Cache Rules（条件式 "Bypass cache"） | viewer-request CloudFront Function，对匹配的请求强制 cache miss（见下）；无条件 bypass → 一个具有 CachingDisabled 语义的自定义 cache policy（所有 TTL 为 0、无 cache-key 输入） |
+| Cache Rules（条件式 "Bypass cache"） | viewer-request CloudFront Function，对匹配的请求强制 cache miss（见下）；无条件 bypass → 语义等同 CachingDisabled 的自定义 cache policy（所有 TTL 为 0、无 cache-key 输入） |
 | Cloud Connector Rules | 独立 cache behaviors + 独立 origins |
 | Custom Error Rules | CloudFront custom error responses |
 | Response Header Transform | Response Headers Policy + CloudFront Functions (viewer-response) |
@@ -25,23 +25,23 @@ CDN pipeline 把以下 Cloudflare 规则类型转换为 CloudFront 等价物：
 
 ### 条件式缓存绕过（cache bypass）
 
-CloudFront 没有请求时"跳过缓存"的开关——缓存决策由 behavior 上的 cache policy 固定，而 behavior 只按路径选择（不按 cookie/header/query）。要转换一条条件式 bypass 缓存的 Cloudflare Cache Rule（例如带 `wordpress_logged_in` cookie 时 bypass，或 `?test=true`），工具会生成一个 viewer-request CloudFront Function：对匹配的请求，注入一个值每请求唯一的 header（`x-cf-cache-bypass`），并把它纳入 cache key。这样每个匹配请求都得到唯一的 cache key → 必然 miss → 必然回源。这是强制 **miss**，不是真正的跳过（响应仍会被存储，但存在一个永不复用的一次性 key 下），但对访客的效果完全一致。
+CloudFront 没有请求时“跳过缓存”的开关。缓不缓存由 behavior 上的 cache policy 定死，而 behavior 只按路径选择，不看 cookie、header 和 query。Cloudflare 的 Cache Rule 却可以按条件 bypass 缓存，例如带 `wordpress_logged_in` cookie 时，或者 `?test=true`。转换这类规则时，工具会生成 viewer-request CloudFront Function，给匹配的请求注入 `x-cf-cache-bypass` header。这个 header 的值每个请求都不同，并且算进 cache key。于是每个匹配请求的 cache key 都是唯一的，必然 miss，必然回源。这是强制 **miss**，不是真正的跳过：响应仍会存下来，只是存在永不复用的一次性 key 下。对访客来说，效果完全一致。
 
-支持的 bypass 条件：任何能在边缘计算的字段——cookie（`http.cookie`、`http.request.cookies["name"]`）、具名 request header（`http.request.headers["name"]`）、具名 query 参数（`http.request.uri.args["name"]`）、query / user-agent / path 子串、method、referer，以及 geo/device 的 `CloudFront-Viewer-*` 字段——存在性检查或标量值比较。（bypass 条件走的是和其他所有规则类型相同的 CFF 条件渲染器，所以别处能转的这里都能转。）
+支持的 bypass 条件：能在边缘计算的字段都可以，做存在性检查或标量值比较。包括 cookie（`http.cookie`、`http.request.cookies["name"]`）、具名 request header（`http.request.headers["name"]`）、具名 query 参数（`http.request.uri.args["name"]`）、query / user-agent / path 子串、method、referer，以及 geo/device 的 `CloudFront-Viewer-*` 字段。bypass 条件和其他所有规则类型共用同一个 CFF 条件渲染器，别处能转的这里都能转。
 
 注意：
-- 多值形式 `any(http.request.cookies["x"][*] == "v")`（以及 header/arg 的等价写法）**不**转换——会被标记为 non-convertible，而不是猜测其意图。
-- 由于 bypass 写入 cache key，它会在运行的 behavior 上产生一次 CFF 调用开销，并为匹配请求产生一次性缓存条目（无害——永不复用，会自然过期淘汰）。
+- 多值形式 `any(http.request.cookies["x"][*] == "v")`（以及 header/arg 的等价写法）**不**转换。工具会报告为 non-convertible，不去猜它的意图。
+- bypass 在哪些 behavior 上运行，哪些 behavior 就多一次 CFF 调用开销。它会写入 cache key，所以匹配的请求还会留下一次性缓存条目。这些条目无害，永不复用，会自然过期淘汰。
 
 ### 源站转发与 Host 覆盖
 
-Cloudflare 把完整请求转发给源站；CloudFront 则会剥掉一切不在 cache key 里的内容，除非 **origin request policy (ORP)** 转发它。每个 behavior 的 ORP 按以下优先级选择（domain 级 all-or-nothing，因此某 behavior 绝不会相对它的 CFF 出现转发不足）：
+Cloudflare 把完整请求转发给源站。CloudFront 会剥掉所有不在 cache key 里的内容，除非有 **origin request policy (ORP)** 转发。每个 behavior 的 ORP 按以下优先级选择。选择以 domain 为单位，all-or-nothing，所以不会出现 behavior 转发的内容少于它的 CFF 所需的情况：
 
-1. **S3 + OAC 源站 → 不用 ORP。** OAC 对请求签名（SigV4）；转发 viewer Host 或任意 header 会破坏签名（403）。CloudFront 会把 Host 设为 bucket 域名本身。
-2. **domain 里任一 behavior 需要 CloudFront native headers**（`CloudFront-Viewer-Country`、device 标志等，因为某条规则要读它们）→ 给该 domain 的**每个**非 S3 behavior 挂一个**自定义 ORP**（`allViewerAndWhitelistCloudFront`）。它转发所有 viewer headers（含 Host）**外加** CloudFront-* native headers，因此读 native header 的 CFF 无论落在哪个 behavior 都能看到。
-3. **否则 → 托管 AllViewer**——转发所有 viewer headers（含 Host），与 Cloudflare 默认一致。
+1. **S3 + OAC 源站 → 不用 ORP。** OAC 对请求签名（SigV4），转发 viewer Host 或任意 header 都会破坏签名（403）。Host 由 CloudFront 自己设为 bucket 域名。
+2. **domain 里任一 behavior 需要 CloudFront native headers**（`CloudFront-Viewer-Country`、device 标志等，因为某条规则要读它们）→ 该 domain 的**每个**非 S3 behavior 都挂**自定义 ORP**（`allViewerAndWhitelistCloudFront`）。它转发所有 viewer headers（含 Host），**外加** CloudFront-* native headers。读 native header 的 CFF 无论落在哪个 behavior 都能看到。
+3. **否则 → 托管 AllViewer。** 转发所有 viewer headers（含 Host），与 Cloudflare 默认一致。
 
-**Host 覆盖**（Cloudflare Origin Rule）**不**改变这个选择——它是正交的。源站 Host 由 CFF 里的 `cf.updateRequestOrigin({hostHeader})` 设置，其显式值优先于 ORP 转发的任何 Host（已实测），所以一个 behavior 可以既需要 native headers（→ 自定义 ORP，它也转发 Host）**又**覆盖 Host，两者不冲突。不存在"Host 覆盖 → 丢弃 viewer Host"的 ORP（旧的 `AllViewerExceptHostHeader` 选择已删除——它会让不匹配的请求无 Host 可用，而且毫无收益,因为 `hostHeader` 本来就赢）。
+**Host 覆盖**（Cloudflare Origin Rule）**不**影响这个选择。源站 Host 由 CFF 里的 `cf.updateRequestOrigin({hostHeader})` 设置，这个显式值优先于 ORP 转发的任何 Host（已实测）。所以同一个 behavior 可以既需要 native headers（→ 自定义 ORP，它也转发 Host），又覆盖 Host，两者不冲突。不存在“Host 覆盖 → 丢弃 viewer Host”的 ORP。旧的 `AllViewerExceptHostHeader` 选择已删除：它会让不匹配的请求无 Host 可用，而且毫无收益，`hostHeader` 本来就优先。
 
 ## CDN Pipeline——不能转换的内容
 
@@ -50,7 +50,7 @@ Cloudflare 把完整请求转发给源站；CloudFront 则会剥掉一切不在 
 | 项目 | 原因 | 替代方案 |
 |------|--------|-------------|
 | Page Rules (legacy) | Cloudflare 已弃用。先迁移到现代规则类型，再用本工具。 | Cloudflare 迁移指南 |
-| Snippets | 跑在 Cloudflare V8 runtime 上的 JavaScript 代码。虽然 Snippets 不能用存储绑定（KV、D1、R2、DO），但可以用 `fetch()`（子请求）、`HTMLRewriter` 和 `request.body`——这些在 CloudFront Functions 中都不可用。只操作 headers、URL 和 cookies 的 Snippets 理论上可以转换，但这些用例已经被 Cloudflare 的声明式规则类型（Redirect Rules、Transform Rules 等）覆盖，本工具已经在转换这些规则。用了 `fetch()`、`HTMLRewriter` 或 body 访问的 Snippets 需要 Lambda@Edge。 | 逐个评估每个 Snippet。简单的 header/URL 逻辑 → CloudFront Functions。`fetch()` 或 `HTMLRewriter` → Lambda@Edge。`request.cf.botManagement` → AWS WAF Bot Control。 |
+| Snippets | 跑在 Cloudflare V8 runtime 上的 JavaScript 代码。虽然 Snippets 不能用存储绑定（KV、D1、R2、DO），但可以用 `fetch()`（子请求）、`HTMLRewriter` 和 `request.body`。这些在 CloudFront Functions 中都不可用。只操作 headers、URL 和 cookies 的 Snippets 理论上可以转换，但 Cloudflare 的声明式规则类型（Redirect Rules、Transform Rules 等）已经覆盖这些用例，本工具会转换这些规则。用了 `fetch()`、`HTMLRewriter` 或 body 访问的 Snippets 需要 Lambda@Edge。 | 逐个评估每个 Snippet。简单的 header/URL 逻辑 → CloudFront Functions。`fetch()` 或 `HTMLRewriter` → Lambda@Edge。`request.cf.botManagement` → AWS WAF Bot Control。 |
 | Workers | 带完整 Cloudflare 平台绑定（KV、Durable Objects、R2、D1、Queues 等）的 TypeScript/JavaScript。任意业务逻辑，需要理解意图才能重写。 | Lambda@Edge 处理请求/响应。复杂的 Workers 可能需要 CloudFront 后面挂独立 Lambda，或完全重写应用。 |
 | URL Normalization | CloudFront 没有这个设置。它在选择 cache behavior 时会自己规范化路径。 | WAF 规则改用 text transformation，见 [WAF 规则里的 URL 路径规范化](#waf-规则里的-url-路径规范化) |
 | Managed Transforms（True-Client-IP 和 security headers 除外） | Cloudflare 专有功能。 | CloudFront 原生等价物（如果有的话） |
@@ -86,22 +86,22 @@ Cloudflare 规则如果同时设置 `Access-Control-Allow-Origin: *` 和 `Access
 
 ### CloudFront Function 大小限制
 
-CloudFront Functions 有 **硬** 10 KB 大小限制（无法通过 Service Quotas 或 AWS Support 提高）。viewer 事件只使用 CloudFront Functions——本工具从不为 viewer-request/response 回退到 Lambda@Edge，因为 L@E 会增加延迟和每请求成本，并改变执行模型。
+CloudFront Functions 有 10 KB 的**硬**大小限制，无法通过 Service Quotas 或 AWS Support 提高。viewer 事件只使用 CloudFront Functions。本工具从不为 viewer-request/response 回退到 Lambda@Edge，因为 L@E 会增加延迟和每请求成本，还会改变执行模型。
 
-当某域名的 `viewer_request.js` 或 `viewer_response.js` 超过 10 KB 时，工具会先压缩；若仍超限，则**整个域名**报告为 `SIZE_EXCEEDED` 交由人工处理（CFF 无法部分部署，request/response 是一个逻辑单元）。工具不会静默丢弃操作，也不会迁移到 Lambda@Edge。可选做法是：简化/拆分该 host 的 Cloudflare 规则，或删除放不下的规则。（`origin_override` 始终留在 CFF 里，用 `cf.updateRequestOrigin`。Lambda@Edge 只用于 default-cache-behavior 的 TTL origin-response——不用于 viewer 事件，也不用于 custom error。）
+某域名的 `viewer_request.js` 或 `viewer_response.js` 超过 10 KB 时，工具会先压缩。压缩后仍超限，**整个域名**报告为 `SIZE_EXCEEDED`，交由人工处理，因为 CFF 无法部分部署，request/response 又是一个逻辑单元。工具不会静默丢弃操作，也不会迁移到 Lambda@Edge。你可以简化或拆分该 host 的 Cloudflare 规则，或者删除放不下的规则。`origin_override` 始终留在 CFF 里，用 `cf.updateRequestOrigin`。Lambda@Edge 只用于 default-cache-behavior 的 TTL origin-response，不用于 viewer 事件，也不用于 custom error。
 
 ### CloudFront 配额限制
 
-配额标注为**软**（可提高）或**硬**（必须重新设计）。大多数软配额通过 Service Quotas 自助提高；少数（如 Functions per account）不在 Service Quotas 里，需要开 AWS Support case。转换报告会为每条警告标明是哪种，避免为不可提高的限制去提交请求。
+配额标注为**软**（可提高）或**硬**（必须重新设计）。大多数软配额可以在 Service Quotas 自助提高。少数（如 Functions per account）不在 Service Quotas 里，需要开 AWS Support case。转换报告的每条警告都会标明是哪种，免得你为无法提高的限制去提交请求。
 
 | 资源 | 限制 | 软/硬 | 超出时的处理 |
 |----------|-------|-------|---------------------------|
-| 每账号 CloudFront Functions 数量 | 100 | 软（Support case） | Content-hash 去重自动共享相同 CFF（如 54 域名 → 5 CFF）。去重后检查；仍超限则在转换报告中警告。此配额**不**在 Service Quotas 里——需开 AWS Support case 提高，而非自助控制台 |
+| 每账号 CloudFront Functions 数量 | 100 | 软（Support case） | Content-hash 去重自动共享相同 CFF（如 54 域名 → 5 CFF）。去重后检查；仍超限则在转换报告中警告。此配额**不**在 Service Quotas 里，不能在控制台自助提高，要开 AWS Support case |
 | 每账号 distributions 数量 | 500 | 软 | 警告（每个代理 host 一个 distribution） |
 | 每账号 KeyValueStores 数量 | 50 | 软 | 警告（每个需要 KVS 的 host 一个） |
-| 每个 distribution 的 cache behaviors | 75 | 软 | 校验报错 + 警告——提高配额或减少 Cloudflare 规则 |
+| 每个 distribution 的 cache behaviors | 75 | 软 | 校验报错 + 警告。提高配额或减少 Cloudflare 规则 |
 | 每账号自定义 cache/ORP/RHP policy 数量 | 各 20 | 软 | 警告 |
-| Cache policy headers / cookies / query strings (whitelist) | 各 10 | 软 | 校验报错 + 警告——配额提高（Service Quotas）之前配置无法部署 |
+| Cache policy headers / cookies / query strings (whitelist) | 各 10 | 软 | 校验报错 + 警告。通过 Service Quotas 提高配额之前，配置无法部署 |
 | Origin request policy headers | 10 | 软 | 警告 |
 | 每个 policy 的 query/header/cookie **名称合计长度** | 1024 | 硬 | 警告（无法提高） |
 | CloudFront Function 大小 | 10 KB | 硬 | 域名报告 `SIZE_EXCEEDED`（见上） |
@@ -117,10 +117,10 @@ CloudFront Functions 有 **硬** 10 KB 大小限制（无法通过 Service Quota
 
 ### Regex 限制
 
-CloudFront path patterns 只支持 `*` 和 `?` 通配符——不支持 regex。当 Cloudflare 规则用了无法映射为单个通配符的 regex/复杂 path 表达式时：
+CloudFront path patterns 只支持 `*` 和 `?` 通配符，不支持 regex。当 Cloudflare 规则用了 regex/复杂 path 表达式，又无法映射为单个通配符 pattern 时：
 
-- **Cache Rules**（TTL / cache-key 设置）：cache 设置作用于某个具体 behavior 的 cache policy，因此其 scope 必须能用该 behavior 的 path pattern 表达。表达不了的（regex、多字段 AND、取反 path）会被记录为 **non-convertible** 并上报——不会路由到 Lambda@Edge 条件式缓存 handler（那个 sink 曾经存在、无人消费、会静默丢规则，已删除）。
-- **其他规则类型**（redirect、rewrite、header transform、cache **bypass**）：这些在 CloudFront Function 里运行，函数会逐请求计算完整条件。它们落在默认 `"*"` behavior，条件被渲染进 CFF JS（基于 `request.uri` 匹配），因此 regex/复杂 path 仍然有效——只是不作为独立的 cache behavior。
+- **Cache Rules**（TTL / cache-key 设置）：cache 设置作用于某个具体 behavior 的 cache policy，所以规则的范围必须能用该 behavior 的 path pattern 表达。表达不了的（regex、多字段 AND、取反 path）会记录并报告为 **non-convertible**，不会路由到 Lambda@Edge 条件式缓存 handler（那个 sink 曾经存在、无人消费、会静默丢规则，已删除）。
+- **其他规则类型**（redirect、rewrite、header transform、cache **bypass**）：在 CloudFront Function 里运行，函数会逐请求计算完整条件。它们落在默认 `"*"` behavior，条件渲染进 CFF JS（基于 `request.uri` 匹配）。regex/复杂 path 仍然有效，只是没有独立的 cache behavior。
 
 ### 不可转换项的处理方式
 
@@ -194,7 +194,7 @@ Cloudflare 默认先规范化路径，再执行规则。AWS WAF 看到的路径�
 
 ### Cloudflare 托管 List（`$cf.*`）
 
-Cloudflare 提供 5 个**托管 IP List**——它自己维护的 IP 威胁情报源，在表达式里用 `ip.src in $cf.open_proxies` 这样引用。它们仅限 Enterprise、由 Cloudflare 维护、**无法导出**，所以没法在 AWS 侧重建成 IP set。引用了托管 List 的规则条件因此不可转换：
+Cloudflare 提供 5 个**托管 IP List**，也就是它自己维护的 IP 威胁情报源，在表达式里用 `ip.src in $cf.open_proxies` 这样引用。这些 List 仅限 Enterprise，由 Cloudflare 维护，**无法导出**，没法在 AWS 上重建成 IP set。所以用到托管 List 的规则条件不可转换：
 
 | Cloudflare 托管 List | 最接近的 AWS 等价物 |
 |----------------------|---------------------|
@@ -206,29 +206,29 @@ Cloudflare 提供 5 个**托管 IP List**——它自己维护的 IP 威胁情�
 
 工具对引用了托管 List 的规则的处理方式：
 
-- 该托管 List 条件会从规则里**丢弃**，并在转换报告里记录（带上面的 AWS 等价物）——不会被静默保留成空匹配或字面匹配。
+- 托管 List 条件会从规则里**删掉**，连同上面的 AWS 等价物一起记录在转换报告里，不会被静默保留成空匹配或字面匹配。
 - 如果托管 List 只是规则的**一个分支**（如 `... and ip.src in $cf.vpn`），规则其余部分照常转换（这个分支会被删掉，见[部分转换的规则](#部分转换的规则)）。
-- 如果它是某条**限速**规则的**全部**条件，限速会保留但变成无条件（限速永远可转换，只丢失托管 List 的 scope-down）。如果它是某条 **block/challenge** 自定义规则的全部条件，该规则会被丢弃——相应防护改由生成的 WebACL 已包含的 **Amazon IP reputation** 和 **Anti-DDoS** managed rule group 覆盖。请查看报告，如需更严格的覆盖，部署后再加上 **Anonymous IP list** managed rule group。
+- 如果它是某条**限速**规则的**全部**条件，限速会保留，但变成无条件（限速永远可转换，只丢失托管 List 的 scope-down）。如果它是某条 **block/challenge** 自定义规则的全部条件，这条规则会被丢弃，相应防护改由生成的 WebACL 已包含的 **Amazon IP reputation** 和 **Anti-DDoS** managed rule group 覆盖。请查看报告，如需更严格的覆盖，部署后再加上 **Anonymous IP list** managed rule group。
 
 ### AWS WAF 硬上限与工具的处理方式
 
-AWS 对每个 WebACL 强制若干**不可提高**的上限（Service Quotas、Support 都不行）：
+AWS 对每个 WebACL 有几项**不可提高**的上限（Service Quotas、Support 都不行）：
 
 | 上限 | 限制 | 工具如何处理 |
 |------|------|-------------|
-| 每 WebACL 速率规则数 | 10 | 超出的速率规则被打包进被引用的 **rule group**（每组 ≤4 条），不计入这 10 条。 |
-| 每 WebACL 引用语句数 | 50（IP set + regex set + rule group + **托管规则组**引用都计入） | 超出的 IP set 引用被打包进 rule group；WebACL 每个 group 只算 1 条引用。 |
-| 每 WebACL 的 WCU | 5000（2027 年 1 月 31 日前，超过 1500 要额外付费；2027 年 2 月 1 日起不再按 WCU 收费，但超过 2500 要通过 Service Quotas 申请提额） | 根据组装好的模板在本地计算。若某 WebACL 超过 5000，工具报告 `STATUS: BLOCKED`——打包无法降低，必须简化规则。 |
+| 每 WebACL 速率规则数 | 10 | 超出的速率规则会移到被引用的 **rule group**（每组 ≤4 条），不计入这 10 条。 |
+| 每 WebACL 引用语句数 | 50（IP set + regex set + rule group + **托管规则组**引用都计入） | 超出的 IP set 引用会移到 rule group，WebACL 里每个 group 只算 1 条引用。 |
+| 每 WebACL 的 WCU | 5000（2027 年 1 月 31 日前，超过 1500 要额外付费；2027 年 2 月 1 日起不再按 WCU 收费，但超过 2500 要通过 Service Quotas 申请提额） | 根据组装好的模板在本地计算。WebACL 超过 5000 时，工具报告 `STATUS: BLOCKED`。移到 rule group 降不了 WCU，必须简化规则。 |
 | 每个 rule group | ≤4 速率规则、≤50 引用、≤5000 WCU | packer 每组填到 ≤4 速率规则 / ≤50 引用、以及 **4500 WCU 预算**（5000 上限减去安全余量），超过就开新组。 |
 
-packer 保留 Cloudflare 固定的阶段顺序（custom → rate → managed），并在规则移入 rule group 时把 label key 改写成正确形式。因此即使配置引用远超 50 个 IP set，默认输出仍是 **2 个 WebACL**——50 引用上限不再强制 per-host 拆分。只有当某 WebACL 的 WCU 超过 5000、或单条规则复杂到无法装入一个 rule group 时才无法部署（`STATUS: BLOCKED`，模板仍会写出供检查）。
+packer 保留 Cloudflare 固定的阶段顺序（custom → rate → managed），规则移到 rule group 时，会把 label key 改写成正确形式。所以即使配置引用远超 50 个 IP set，默认输出仍是 **2 个 WebACL**，不会再因为 50 引用上限而必须按域名拆分 WebACL。只有某个 WebACL 的 WCU 超过 5000，或者单条规则复杂到一个 rule group 装不下时，才无法部署（`STATUS: BLOCKED`，模板仍会写出供检查）。
 
 ### 会改变的速率限制语义
 
-- **`mitigation_timeout`（封禁时长）会丢失。** Cloudflare 可在触发后固定封禁一段时间；AWS WAF 只在滑动窗口速率持续超限时封禁（速率下降后约 ≤30s 解封）。AWS 没有对应能力，因此这个字段不会被带过来——速率规则本身仍会转换（阈值 + 窗口），只是丢掉固定封禁时长。这是整体功能层面的限制，在此文档说明；生成的部署报告不会逐条标注。
-- **过低的阈值会被放大，不会被丢弃。** AWS 每个评估窗口（{60,120,300,600} 秒）最低速率是 10；低于此的 Cloudflare 速率会被放大到第一个合法窗口，兜底为 10/600s。略微宽松，报告中注明。
-- **计数器是 per-WebACL-实例的。** 一个 WebACL 挂到 N 个 CloudFront distribution 会跨它们共享一个计数器（符合 Cloudflare 的 zone-wide 语义）。工具不合并不同的速率规则（共享计数器会让一个跨路径分散请求的客户端以远低于各规则阈值的量被限流）。
-- **部分速率规则整条无法转换（报告为 `NON_CONVERTIBLE`）。** 当速率规则的计数语义 AWS 无法复现时，整条规则列入报告交由人工重建，而不是被转换成错误的阈值。三种情况：`requests_to_origin`（Cloudflare 只计回源、未命中缓存的请求，而 CloudFront 上的 WebACL 在缓存前运行、对所有请求计数，同一阈值会更早触发）、`counting_expression`（独立计数表达式没有 AWS 对应）、以及 characteristics 不是 `{ip.src, cf.colo.id}` 子集、或不含 `ip.src` 的聚合（header/cookie/path/ASN 等需要 RBR `CUSTOM_KEYS`，而只有 `cf.colo.id` 或空集则没有 per-source-IP 键）。这些规则会在部署 README 中逐条列出。
+- **`mitigation_timeout`（封禁时长）会丢失。** Cloudflare 可以在触发后固定封禁一段时间。AWS WAF 只在滑动窗口速率持续超限时封禁（速率下降后约 ≤30s 解封）。AWS 没有对应能力，这个字段不会带过来。速率规则本身仍会转换（阈值 + 窗口），只是丢掉固定封禁时长。这个限制针对整个功能，所以写在本文里，生成的报告不会逐条标注。
+- **过低的阈值会被放大，不会被丢弃。** AWS 每个评估窗口（{60,120,300,600} 秒）最低速率是 10。Cloudflare 速率低于这个值时，会放大到第一个合法窗口，兜底为 10/600s。结果略微宽松，报告中会注明。
+- **计数器按 WebACL 实例计数。** 一个 WebACL 挂到 N 个 CloudFront distribution 时，这些 distribution 共享一个计数器（符合 Cloudflare 的 zone-wide 语义）。工具不合并不同的速率规则。如果共享计数器，客户端把请求分散到多个路径时，请求量远低于各规则的阈值就会被限流。
+- **部分速率规则整条无法转换（报告为 `NON_CONVERTIBLE`）。** AWS 无法复现速率规则的计数语义时，整条规则列入报告，交由人工重建，不会转换成错误的阈值。有三种情况。`requests_to_origin`：Cloudflare 只计回源、未命中缓存的请求，而 CloudFront 上的 WebACL 在缓存前运行，对所有请求计数，同一阈值会更早触发。`counting_expression`：独立计数表达式在 AWS 上没有对应。第三种是 characteristics 不是 `{ip.src, cf.colo.id}` 子集、或不含 `ip.src` 的聚合：header/cookie/path/ASN 等需要 RBR `CUSTOM_KEYS`，只有 `cf.colo.id` 或空集则没有 per-source-IP 键。这些规则会在部署 README 中逐条列出。
 
 ## 通用限制
 
@@ -246,6 +246,6 @@ AI 生成的配置在上生产前必须人工审查。重点关注：
 
 ### 本工具不配置的功能
 
-- **CloudFront access logging**——涉及 S3 bucket、日志格式、共享还是按域名分等决策，超出迁移范围。
-- **Lambda@Edge origin-response**——当某规则需要它时（default-cache-behavior 的 TTL handler），这是**全自动**的：IAM role、archive、Lambda 函数和 `main.tf` 中的 `qualified_arn` 引用都由 scaffold 生成。工具**不**为 custom-error 规则生成 Lambda@Edge origin-response，也不再生成 CFF+KVS 内联错误页（该路径已退役）。Custom error 规则只有在 CloudFront 原生 `custom_error_response` 能表达 status/path/remap 时才转换，否则报告为 non-convertible（见上面的 Custom Error 行）。viewer 事件也没有 Lambda@Edge——超过 10 KB 的 CFF 会报告 `SIZE_EXCEEDED` 交由人工处理，绝不拆分到 L@E。
-- **DNS 切换**——工具会生成 CloudFront distributions，但不会动 DNS 记录。确认配置没问题后，你自己更新 DNS 指向 CloudFront。
+- **CloudFront access logging**：涉及 S3 bucket、日志格式、共享还是按域名分等决策，超出迁移范围。
+- **Lambda@Edge origin-response**：规则需要它时（default-cache-behavior 的 TTL handler），全自动生成。IAM role、archive、Lambda 函数和 `main.tf` 中的 `qualified_arn` 引用都由 scaffold 生成。工具**不**为 custom-error 规则生成 Lambda@Edge origin-response，也不再生成 CFF+KVS 内联错误页（该路径已退役）。CloudFront 原生 `custom_error_response` 能表达 status/path/remap 的 Custom error 规则才会转换，否则报告为 non-convertible（见上面的 Custom Error 行）。viewer 事件也没有 Lambda@Edge。超过 10 KB 的 CFF 会报告 `SIZE_EXCEEDED` 交由人工处理，绝不移到 L@E。
+- **DNS 切换**：工具会生成 CloudFront distributions，但不会动 DNS 记录。确认配置没问题后，你自己更新 DNS 指向 CloudFront。

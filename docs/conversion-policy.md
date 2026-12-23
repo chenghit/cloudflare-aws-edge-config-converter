@@ -28,7 +28,7 @@ widened in scope.
 Cloudflare features the pipeline does **not** read at all (Workers, Snippets, Page Shield, and the rest of
 the "Explicitly not converted" list) cannot enter the outcome ledger. They are surfaced by a separate,
 lightweight **ignored-feature report**: it lists the known backup files that are present but not processed,
-so an unconverted feature is visible to the user rather than invisibly absent.
+so an unconverted feature is visible to the user instead of silently missing.
 
 Two consequences the implementation must honor:
 
@@ -49,8 +49,8 @@ only: "is this on the convertible list, and does it render provably-correct outp
 | `NON_CONVERTIBLE` | No faithful CloudFront equivalent. Not converted. | Reported with a reason + suggested alternative |
 
 Process **STATUS reflects whether the run completed and the artifact is deployable, not how much
-converted.** A completed run with expected `LOSSY`/`NON_CONVERTIBLE` items is still `STATUS: OK` — NC is the
-normal result of a migration, aggregated in `migration-report.html`, not a failure. The existing status
+converted.** A completed run with expected `LOSSY`/`NON_CONVERTIBLE` items is still `STATUS: OK`. NC is the
+normal result of a migration, not a failure, and it is aggregated in `migration-report.html`. The existing status
 tokens keep their current meaning and exit codes (`_STATUS_EXIT`):
 
 - `OK` (exit 0): run completed; artifact deployable.
@@ -61,7 +61,7 @@ tokens keep their current meaning and exit codes (`_STATUS_EXIT`):
 Conversion **completeness** is a *separate* field in the report, independent of process STATUS:
 `COMPLETE_EXACT` (every outcome EXACT) vs `PARTIAL_WITH_NC` (some LOSSY/NC). A normal migration with
 expected NC is `STATUS: OK` + `PARTIAL_WITH_NC`. (This supersedes an earlier L2 plan that would have made
-NC flip STATUS to PARTIAL — that collides with PARTIAL's existing exit-3 "domains failed" meaning.)
+NC flip STATUS to PARTIAL, which collides with PARTIAL's existing exit-3 "domains failed" meaning.)
 
 ## What the pipeline reads
 
@@ -77,12 +77,12 @@ Connector Rules.
 
 | Rule family | Converts (`EXACT`, unless noted) | Non-convertible |
 |---|---|---|
-| **Redirect Rules** | CFF viewer-request. Target + condition built from the core whitelist below. | Target/condition using a non-core function, field, or operator. |
+| **Redirect Rules** | CFF viewer-request. Target + condition built from the core allowlist below. | Target/condition using a non-core function, field, or operator. |
 | **URL Rewrite Rules** | CFF viewer-request. `concat` / `regex_replace` / `wildcard_replace` on `uri.path` / `full_uri` are core. | Non-core function or scope. |
 | **Configuration Rules** | Only the two settings the processor maps: viewer protocol policy (from the `ssl` mode) and minimum TLS version (`min_tls_version`). | Everything else: `always_use_https`, HTTP-version toggles, `email_obfuscation`, `browser_check`, `rocket_loader`, `mirage`, `polish`, `hotlink_protection`, `security_level`, `opportunistic_encryption`, `server_side_excludes`, `minify`, etc. |
 | **Origin Rules** | CFF `updateRequestOrigin` with `host` / `host_header` / `port` / `sni` (protocol is inferred from the port, not a source override), or an independent cache behavior. An S3+OAC re-point is dropped as unnecessary. | Non-path scope, or an override CloudFront cannot represent. |
 | **Cache Rules** | Cache policy on a path-pattern behavior (TTL, cache key). Scope must reduce to a single CloudFront path pattern (`*` `?` only). Conditional "bypass cache" → forced-miss CFF (frozen scope, below). | Regex / multi-field / negated-path scope; `status_code_ttl`; `serve_stale`; `origin_error_page_passthru`; `cache_reserve`; `read_timeout`; respect-origin after a TTL override; `browser_ttl` reset; any `ip.src` condition. |
-| **Request Header Transform** | CFF viewer-request + ORP. `set` / `remove` of a writable header with a core-whitelist value. | `add` / append (both phases, see below); disallowed/read-only headers; dynamic value using a non-core function or field. |
+| **Request Header Transform** | CFF viewer-request + ORP. `set` / `remove` of a writable header with a core-allowlist value. | `add` / append (both phases, see below); disallowed/read-only headers; dynamic value using a non-core function or field. |
 | **Response Header Transform** | Static security headers (HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Content-Security-Policy, X-XSS-Protection) via Response Headers Policy. CFF viewer-response `set`/`remove` is **`LOSSY`** (a viewer-response function does not run on origin 4xx/5xx, custom-error, or WAF-blocked responses). | `add` / append duplicate; CORS credentials + wildcard (decision #2); a header with no RHP field that is not exactly preservable (e.g. Permissions-Policy). |
 | **Custom Error Rules** | Native `custom_error_response` only: supported status codes (400, 403, 404, 405, 414, 416, 500–504) with `response_page_path` / response-code remap. | Inline body (decision #1); response-phase condition; dynamic headers/logic; unsupported status code. |
 | **Compression Rules** | Cache policy `enable_gzip` / `enable_brotli`. | Scope CloudFront cannot express; any `ip.src` condition. |
@@ -91,7 +91,7 @@ Connector Rules.
 
 ## The core expression whitelist
 
-Conditions and dynamic values convert **only** when built entirely from this whitelist. Anything else is
+Conditions and dynamic values convert **only** when built entirely from this allowlist. Anything else is
 `NON_CONVERTIBLE`.
 
 - **Condition fields** (string- or boolean-typed only):
@@ -108,9 +108,9 @@ Conditions and dynamic values convert **only** when built entirely from this whi
     country code the derived mapping is deterministic and exact, but Cloudflare-vs-CloudFront geo-provider
     differences in the country itself remain reported in `migration-report.html` (the same caveat applies to
     every native geo field, not just the derived ones). **Exception:** `continent == "T1"` (Cloudflare's Tor
-    pseudo-continent), or a set containing `"T1"`, is `NON_CONVERTIBLE` — CloudFront has no Tor equivalent,
-    so it cannot be derived from country. Kept because EU/continent compliance targeting is a real customer
-    need.
+    pseudo-continent), or a set containing `"T1"`, is `NON_CONVERTIBLE`. CloudFront has no Tor equivalent,
+    so it cannot be derived from country. The two derived fields are kept because EU/continent compliance
+    targeting is a real customer need.
   - Device flags (`CloudFront-Is-*-Viewer`, string `"true"`/`"false"`) where used.
 - **Operators**: `eq`, `ne`, `contains`, `starts_with`, `ends_with`, `wildcard`, `strict_wildcard`,
   `matches` (regex, rendered into the CFF; it is not a native path pattern), `in` (string set), and their
@@ -118,11 +118,11 @@ Conditions and dynamic values convert **only** when built entirely from this whi
 - **Dynamic-value functions**: `concat`, `regex_replace`, `wildcard_replace`, `lower`, `upper`. These are
   the functions the generator renders with a proven runtime equivalent.
 
-**Explicitly NOT on the whitelist → `NON_CONVERTIBLE`:**
+**Explicitly NOT on the allowlist → `NON_CONVERTIBLE`:**
 
 - **Numeric-valued geolocation fields**: `asnum`, `latitude`, `longitude`, `metro_code`. CloudFront sends
   these as header text; a numeric comparison needs a parse + fail-closed handling, and they do not occur in
-  practice. Off the whitelist.
+  practice. Off the allowlist.
 - **`ip.src` as a scalar comparison**. Only an `in_kvs` IP-list membership is meaningful, and CIDR lists are
   themselves NC (use AWS WAF). A bare `ip.src eq/ne/contains` is NC.
 - **Float values, and numeric or otherwise non-string sets.**
@@ -155,7 +155,7 @@ by the pipeline (they appear in the ignored-feature report); a few are read but 
 | Cache Reserve | Abandon | Cloudflare storage/cache product. |
 | Early Hints | Abandon or report only | No direct CloudFront migration item. |
 | Image Resizing / Polish / Mirage / WebP | Abandon | Cloudflare image optimization; AWS needs a separate design, do not auto-guess. |
-| Rocket Loader / Minify | Abandon | Front-end rewrite/optimization, not a CloudFront native. |
+| Rocket Loader / Minify | Abandon | Front-end rewrite/optimization, not a CloudFront native feature. |
 | Page Shield | Abandon | Cloudflare security product. Suggest AWS WAF/monitoring, do not convert. |
 | Browser Check / Security Level | Abandon | Cloudflare scoring/challenge policy; no equivalent mapping. |
 | Hotlink Protection | Abandon auto-conversion | Achievable with Referer logic, but that is a security rewrite; confirm manually. |
@@ -182,14 +182,14 @@ Decisions that narrow the current implementation. These are the deltas from what
 |---|---|
 | Custom Error inline body via CFF+KVS | → `NON_CONVERTIBLE`. Keep only native `custom_error_response` (status / `response_page_path` / remap). |
 | CORS credentials + wildcard-origin workaround | → `NON_CONVERTIBLE`. The Fetch/CORS standard forbids `Access-Control-Allow-Credentials: true` with `*` (browsers reject the response); CloudFront neither rejects nor fixes the combination, and the ~60-TLD wildcard substitution is not a faithful equivalent of an unconditional `*`+credentials rule. |
-| Broad Cloudflare dynamic-expression coverage | → Narrow to the core function whitelist above. Complex, edge, and hard-to-prove functions default to `NON_CONVERTIBLE`. |
+| Broad Cloudflare dynamic-expression coverage | → Narrow to the core function allowlist above. Complex, edge, and hard-to-prove functions default to `NON_CONVERTIBLE`. |
 | Conditional cache-bypass forced-miss | → Keep the existing capability, but **freeze** its scope. Do not extend it into a general request-time cache simulator. |
 | Geo `continent` / `is_in_european_union` | → **KEEP** as an explicit, documented tool feature. `EXACT` (with the geo-source caveat) for the seven real continents / EU membership, derived from `CloudFront-Viewer-Country` via a versioned, tested country→continent / country→EU KVS table. A deliberate exception to "native-only," justified because the derivation is provably exact given the country code. **`continent == "T1"` (Tor) → `NON_CONVERTIBLE`** (no CloudFront equivalent). EU/continent compliance targeting is a real customer requirement. |
 
 ## How this is enforced (implementation contract)
 
 - **One authority.** The convertible lists above are represented once in code and consumed by the
-  processor, the chunk/JS validators, and the generator. No component keeps its own separate allow-list.
+  processor, the chunk/JS validators, and the generator. No component keeps its own separate allowlist.
 - **Processor decides the outcome.** Each processor classifies every source leaf `EXACT` / `LOSSY` /
   `NON_CONVERTIBLE` against this policy and records it in the outcome ledger.
 - **The sink aborts only on an internal bug.** `_append_viewer_op` (and peers) raise a fatal ledger error
@@ -205,8 +205,8 @@ Decisions that narrow the current implementation. These are the deltas from what
   If any of those is missing, that is a converter bug or a deploy blocker, never a runtime best-effort
   fallback. Forwarding is bounded by the ORP header quota (a soft per-policy limit, ~10 CloudFront headers):
   a domain whose rules need more native headers than the budget is a **surfaced quota/deploy concern**
-  (raise the quota, or reduce the fields), not a silent drop. The exact ORP strategy — a custom
-  whitelist vs a managed CloudFront-headers policy, and the managed policy's Host-forwarding tradeoff — is
+  (raise the quota, or reduce the fields), not a silent drop. The exact ORP strategy (a custom
+  allowlist vs a managed CloudFront-headers policy, and the managed policy's Host-forwarding tradeoff) is
   settled in the code phase.
 
 ---

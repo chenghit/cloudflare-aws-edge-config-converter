@@ -1,26 +1,26 @@
 # Cloudflare 到 AWS 边缘服务迁移工具 | [English](./README.md)
 
-**通过 AI 对话，自动将 Cloudflare 配置转换为 AWS 边缘服务配置**
+**跟 AI 对话，就能把 Cloudflare 配置自动转换成 AWS 边缘服务配置**
 
-本工具读取 Cloudflare 配置备份（由 `backup/` 目录里自带的备份脚本生成），生成可直接部署的 AWS WAF（CloudFormation）和 CloudFront（Terraform）配置——包括缓存策略、CloudFront Functions、Lambda@Edge 和 KVS 数据。
+本工具读取 Cloudflare 配置备份，生成可以直接部署的 AWS WAF（CloudFormation）和 CloudFront（Terraform）配置，包括缓存策略、CloudFront Functions、Lambda@Edge 和 KVS 数据。备份用 `backup/` 目录里自带的脚本生成。
 
 ## 快速开始
 
-无需安装。克隆仓库，然后让你的 AI agent（Claude Code、Kiro CLI、Codex、Cursor 等）来驱动它。
+无需安装。克隆仓库，剩下的交给你的 AI agent（Claude Code、Kiro CLI、Codex、Cursor 等）来跑。
 
 ```bash
 git clone https://github.com/chenghit/cloudflare-aws-edge-config-converter.git
 ```
 
-首先，让 agent 认识这个仓库，它才知道怎么驱动流程：
+先让 agent 读一下这个仓库的说明，它才知道流程怎么跑：
 
 ```
 阅读 /path/to/cloudflare-aws-edge-config-converter 里的 AGENTS.md。
 ```
 
-它会读取 `AGENTS.md` → `converter/SKILL.md`，然后就准备好了。
+它会依次读取 `AGENTS.md` → `converter/SKILL.md`，读完就可以开始了。
 
-**接下来，你需要一份 Cloudflare 配置备份**——转换器读取的是这份备份，它自己不会去调 Cloudflare API。如果你还没有，本仓库的 `backup/` 目录里有生成脚本，agent 会指导你运行它（它不会看到你的 API 凭据——凭据由你自己配置）。详见 [获取备份](#获取备份)。已经有备份了？直接把路径告诉 agent。
+**接下来，你需要一份 Cloudflare 配置备份**。转换器只读备份，不会自己去调 Cloudflare API。还没有备份的话，本仓库的 `backup/` 目录里有生成脚本，agent 会指导你运行。API 凭据由你自己配置，agent 不会看到。详见 [获取备份](#获取备份)。已经有备份了？直接把路径告诉 agent。
 
 然后让 agent 转换：
 
@@ -42,21 +42,21 @@ git clone https://github.com/chenghit/cloudflare-aws-edge-config-converter.git
 读取转换报告，帮我部署到 AWS。
 ```
 
-agent 会按报告里的部署步骤操作（Terraform apply / CloudFormation），并先告诉你有哪些手动前置。**CDN 特别注意：部署前先在 us-east-1 准备好 ACM 证书**。每个 distribution 需要一张 SAN 能覆盖它的证书。一层通配符只覆盖一层，`*.example.com` 覆盖 `www.example.com`，但四级子域名 `app.eu.example.com` 需要 `*.eu.example.com`。工具生成的 `resolve-certs.py` 会按 SAN 覆盖把你已签发的证书匹配到每个域名并填好 ARN；哪个域名没有能覆盖它的证书，它会停下来明确告诉你要签什么。批准前请先看一遍报告，部署什么由你掌控。
+agent 会先告诉你有哪些准备工作要手动做，再按报告里的部署步骤操作（Terraform apply / CloudFormation）。**CDN 特别注意：部署前先在 us-east-1 准备好 ACM 证书**。每个 distribution 都需要一张 SAN 能覆盖其域名的证书。一层通配符只覆盖一层，`*.example.com` 覆盖 `www.example.com`，但四级子域名 `app.eu.example.com` 需要 `*.eu.example.com`。工具生成的 `resolve-certs.py` 会按 SAN 覆盖把你已签发的证书匹配到每个域名并填好 ARN。哪个域名没有证书能覆盖，脚本会停下来，明确告诉你要签什么。批准前请先看一遍报告，部署什么由你决定。
 
-请始终提供 **备份根目录**（包含 `account/` 和 zone 子目录如 `example.com/` 的那个目录）。**不要**提供子目录——WAF 和 CDN pipeline 都需要 `account/` 目录中的文件（WAF 需要 IP 列表，CDN 需要 bulk redirect 列表），这些文件位于 zone 目录之外。
+请始终提供 **备份根目录**（包含 `account/` 和 zone 子目录如 `example.com/` 的那个目录）。**不要**提供子目录。WAF 和 CDN 流程都要用 `account/` 目录里的文件（WAF 用 IP 列表，CDN 用批量重定向列表），这些文件不在 zone 目录里。
 
-如需在没有自己配置的情况下测试，可使用 `examples/cloudflare-configs/`。
+手头没有自己的配置也能测试，用 `examples/cloudflare-configs/` 就行。
 
 ## 前提条件
 
-- **一个 AI 编码 agent** — Claude Code、Kiro CLI、Codex、Cursor，或任何能读取 markdown 文件并运行 shell 命令的 agent。agent 只需要理解用户意图、运行脚本，以及为非英文用户翻译部署文档。支持 Agent Skills 格式的工具（Kiro CLI、Claude Code）会自动发现 `converter/SKILL.md`；其他工具读取 `AGENTS.md`（很多工具会自动读取），或由你指给它。
-- **Terraform** >= 1.8.0，AWS Provider >= 6.x — [安装 Terraform](https://developer.hashicorp.com/terraform/install)。仅 CDN pipeline 需要。WAF pipeline 使用 CloudFormation（不需要 Terraform）。
-- **Python 3** — WAF 和 CDN pipeline 的脚本都需要。WAF pipeline 完全基于 Python（表达式解析、分析、验证、CloudFormation 生成）。CDN 用 Python 做规则预处理、IR 校验和合并（Stage 3–7.6）。macOS 和大多数 Linux 发行版已预装。转换流程无需第三方包（仅用标准库）。**部署阶段**：有 KVS 的 CDN 域名（批量重定向、IP 列表、错误页面）会生成 `seed-kvs.py` 脚本，需要**带 CRT 扩展的 `boto3`**（CloudFront KeyValueStore 的 SigV4a 签名依赖它）——部署前运行 `pip install 'boto3[crt]'`（记得加引号）安装。只装普通 `boto3` 会在 seeding 时报签名错误。
-- **模型**：转换 pipeline 本身无模型要求——所有脚本都是确定性 Python，零 LLM 调用。
+- **一个 AI 编码 agent**：Claude Code、Kiro CLI、Codex、Cursor 都行，其他能读 markdown 文件、能运行 shell 命令的 agent 也可以。agent 只需要理解用户意图、运行脚本，以及为非英文用户翻译部署文档。支持 Agent Skills 格式的工具（Kiro CLI、Claude Code）会自动发现 `converter/SKILL.md`。其他工具读取 `AGENTS.md`（很多会自动读取），没有自动读取就由你指给它。
+- **Terraform** >= 1.8.0，AWS Provider >= 6.x：[安装 Terraform](https://developer.hashicorp.com/terraform/install)。只有 CDN 流程需要。WAF 流程用 CloudFormation，不需要 Terraform。
+- **Python 3**：WAF 和 CDN 流程的脚本都需要。WAF 流程全部用 Python 完成（表达式解析、分析、验证、CloudFormation 生成）。CDN 用 Python 做规则预处理、IR 校验和合并（Stage 3–7.6）。macOS 和大多数 Linux 发行版已预装。转换流程只用标准库，无需第三方包。**部署阶段**：有 KVS 的 CDN 域名（批量重定向、IP 列表、错误页面）会生成 `seed-kvs.py` 脚本，需要**带 CRT 扩展的 `boto3`**，CloudFront KeyValueStore 的 SigV4a 签名要用到。部署前运行 `pip install 'boto3[crt]'`（记得加引号）安装。只装普通 `boto3`，导入数据时会报签名错误。
+- **模型**：转换流程本身对模型没有要求。所有脚本都是确定性 Python，零 LLM 调用。
 - **备份步骤需要**：`bash`、`curl` 和 `jq`。详见 `backup/README.md`。
-- **ACM 证书**（仅 CDN）：CloudFront 要求证书位于 us-east-1。部署前先申请好 SAN 能覆盖各域名的证书。一层通配符只覆盖一层，`*.example.com` 覆盖 `www.example.com`，四级子域名 `app.eu.example.com` 则需要 `*.eu.example.com`（一张证书可以同时挂这两个 SAN）。工具生成的 `resolve-certs.py` 会按 SAN 覆盖把已签发的证书匹配到每个域名，把 ARN 填进各域名工具独占的 `certs.auto.tfvars.json`；在 `terraform apply` 前运行它，或用 `-var cert_arn_<san>=arn:...` 覆盖某个选择。
-- **输入格式**：支持由自带的 `backup/` 脚本生成的备份。不兼容 [cf-terraforming](https://github.com/cloudflare/cf-terraforming)——详见 [为何不用 cf-terraforming？](./docs/why-not-cf-terraforming.md)
+- **ACM 证书**（仅 CDN）：CloudFront 要求证书位于 us-east-1。部署前先申请好 SAN 能覆盖各域名的证书。一层通配符只覆盖一层，`*.example.com` 覆盖 `www.example.com`，四级子域名 `app.eu.example.com` 则需要 `*.eu.example.com`（一张证书可以同时挂这两个 SAN）。工具生成的 `resolve-certs.py` 会按 SAN 覆盖把已签发的证书匹配到每个域名，把 ARN 填进各域名的 `certs.auto.tfvars.json`（这个文件由工具专用）。在 `terraform apply` 前运行这个脚本，想换证书就用 `-var cert_arn_<san>=arn:...` 覆盖。
+- **输入格式**：支持自带的 `backup/` 脚本生成的备份。不兼容 [cf-terraforming](https://github.com/cloudflare/cf-terraforming)，原因见 [为何不用 cf-terraforming？](./docs/why-not-cf-terraforming.md)
 
 ## 转换范围
 
@@ -78,15 +78,15 @@ agent 会按报告里的部署步骤操作（Terraform apply / CloudFormation）
 
 ## 工作原理
 
-你的 AI agent 读取 `converter/SKILL.md`，作为编排器调度确定性 Python 脚本完成 WAF 和 CDN 两条 pipeline。
+你的 AI agent 读取 `converter/SKILL.md`，按顺序运行 WAF 和 CDN 两条流程的确定性 Python 脚本。
 
-**WAF 流程**（全 Python，零 LLM）：分析 IP 列表 → 分析自定义规则 → 分析速率限制 → 合并 → 校验 → 生成 CloudFormation（**rule-group overflow packer 让每个 WebACL 保持在 AWS 硬限制内**）
+**WAF 流程**（全 Python，零 LLM）：分析 IP 列表 → 分析自定义规则 → 分析速率限制 → 合并 → 校验 → 生成 CloudFormation（超出的规则移到规则组，让每个 WebACL 保持在 AWS 硬限制内）
 
-WAF pipeline 默认生成 2 个 WebACL（website + api）。一个 rule-group overflow packer 把超出的速率规则和 IP set 引用移入被引用的 rule group，从而让每个 WebACL 保持在 AWS 的硬性上限内——每 WebACL 最多 10 条速率规则、50 条引用语句（rule group 内的规则不占用这两个上限，整个 rule group 只算 WebACL 的 1 条引用）。因此引用超过 50 不再强制 per-domain 拆分。`--force-split`（每个代理域名一个 WebACL）仍可按需使用，它同样走这个 packer。每个 WebACL 包含搜索引擎标签规则（Googlebot/Bingbot/YandexBot）、Anti-DDoS（排除搜索引擎）和 always-on challenge 规则（Count 模式——用户确认后手动改为 Challenge）。只有当某个 WebACL 的 WCU 超过 5000 硬上限、或单条规则复杂到无法装入一个 rule group 时才无法部署，此时工具报告 `STATUS: BLOCKED`（模板仍会写出供检查）。
+WAF 流程默认生成 2 个 WebACL（website + api）。AWS 规定每个 WebACL 最多 10 条速率规则、50 条引用语句，这是硬上限。超出的速率规则和 IP set 引用会移到规则组，再由 WebACL 引用这个规则组。规则组里的规则不占用这两个上限，整个规则组只算 WebACL 的 1 条引用。所以引用超过 50 条，也不用再按域名拆分 WebACL。`--force-split`（每个代理域名一个 WebACL）仍可按需使用，超出的规则同样会移到规则组。每个 WebACL 包含搜索引擎标签规则（Googlebot/Bingbot/YandexBot）、Anti-DDoS（排除搜索引擎）和 always-on challenge 规则（Count 模式，用户确认后手动改为 Challenge）。只有两种情况无法部署：某个 WebACL 的 WCU 超过 5000 硬上限，或者单条规则太复杂，一个规则组装不下。这时工具会报告 `STATUS: BLOCKED`（模板仍会写出供检查）。
 
-**CDN 流程**（0 个 LLM 阶段 + 10 个 Python 脚本）：**🐍 解析 DNS + 生成域名配置** → **🐍 预处理规则** → **🐍 校验 IR** → **🐍 合并去重** → **🐍 校验最终 IR** → **🐍 生成共享策略** → **🐍 生成每域名 Terraform 骨架** → **🐍 生成每域名测试脚本** → **🐍 生成每域名 JS** → **🐍 校验 JS**
+**CDN 流程**（0 个 LLM 阶段 + 10 个 Python 脚本）：解析 DNS + 生成域名配置 → 预处理规则 → 校验 IR → 合并去重 → 校验最终 IR → 生成共享策略 → 生成每域名 Terraform 骨架 → 生成每域名测试脚本 → 生成每域名 JS → 校验 JS
 
-所有 CDN 阶段都是确定性 Python 脚本，零 LLM 调用，转换过程零用户交互。Stage 1 自动解析 DNS 并生成域名列表。证书 ARN 在部署时由生成的 `resolve-certs.py` 按 ACM SAN 覆盖填入，不再靠 Terraform data source 去猜。整个工具（WAF + CDN）完全不依赖模型。
+CDN 的所有阶段都是确定性 Python 脚本，零 LLM 调用，转换过程中也不需要用户操作。Stage 1 自动解析 DNS 并生成域名列表。证书 ARN 在部署时由生成的 `resolve-certs.py` 按 ACM SAN 覆盖填入，不靠 Terraform data source 去猜。整个工具（WAF + CDN）完全不依赖模型。
 
 ```mermaid
 flowchart TD
@@ -113,7 +113,7 @@ flowchart TD
     style CDN_Done fill:#9f9,stroke:#333
 ```
 
-**转换全自动：** 转换过程无需用户交互。DNS 解析自动生成域名配置。部署时由 `resolve-certs.py` 按 SAN 覆盖把你在 us-east-1 已签发的证书匹配到每个域名、填好 ARN（想改某个选择就用 `-var cert_arn_<san>=...`）。
+**转换全自动：** 转换过程中不需要用户操作。DNS 解析自动生成域名配置。部署时由 `resolve-certs.py` 按 SAN 覆盖把你在 us-east-1 已签发的证书匹配到每个域名、填好 ARN（想换证书就用 `-var cert_arn_<san>=...`）。
 
 ## CDN 流程详情
 
@@ -154,17 +154,17 @@ cloudflare-to-aws-cdn/
 <details>
 <summary>扩展性与限速</summary>
 
-- **设计目标：** 已测试最多 54 个代理域名。更大的 zone 也应该可以工作——Python 脚本在单次调用中处理所有域名。
-- **每次转换一个 zone。** 如果备份含多个域名（很正常——`config.example` 自带两个），agent 会逐个转换到各自独立的输出目录，无需重新备份。
-- **CFF 配额：** 默认 100 个/账号。Content-hash 去重自动共享相同 CFF（如 54 域名 → 5 CFF）。仅当大量域名有独立 CFF 逻辑时才需关注。
-- **KVS 配额：** 默认 50 个/账号（软限制）。Content-hash 去重自动共享相同 KVS（如 54 域名 → 2 KVS）。去重后仍超限请[申请提额](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。
+- **设计目标：** 已测试最多 54 个代理域名。更大的 zone 应该也没问题，Python 脚本一次就能处理所有域名。
+- **每次转换一个 zone。** 备份里有多个域名很正常（`config.example` 就自带两个），agent 会逐个转换到各自独立的输出目录，无需重新备份。
+- **CFF 配额：** 默认 100 个/账号。相同的 CFF 会按内容哈希自动去重，多个域名共享（如 54 域名 → 5 CFF）。只有大量域名各有独立的 CFF 逻辑时才需要留意。
+- **KVS 配额：** 默认 50 个/账号（软限制）。相同的 KVS 也会按内容哈希去重，多个域名共享（如 54 域名 → 2 KVS）。去重后仍超限请[申请提额](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。
 
 </details>
 
 <details>
 <summary>预计转换时间</summary>
 
-转换时间取决于规则/域名数量。以下基准使用项目自带的 `examples/cloudflare-configs/`（1 个 zone、54 个代理域名、80+ 条 CDN 规则 + 20 条 WAF 规则，覆盖 12+ 种规则类型——包括正则表达式、OR 条件、地理路由、CORS、批量重定向、内联错误页面和 KV 存储数据）：
+转换时间取决于规则/域名数量。以下基准使用项目自带的 `examples/cloudflare-configs/`：1 个 zone、54 个代理域名、80+ 条 CDN 规则 + 20 条 WAF 规则，覆盖 12+ 种规则类型，包括正则表达式、OR 条件、地理路由、CORS、批量重定向、内联错误页面和 KV 存储数据。
 
 | 流程 | 时间 |
 |------|------|
@@ -172,8 +172,8 @@ cloudflare-to-aws-cdn/
 | CDN | <1 秒（全 Python，无 LLM，全自动） |
 
 时间分布：
-- **WAF**：全 Python pipeline，总计 <1 秒（无 LLM 调用）。
-- **CDN**：全部 10 个 Python 阶段总计 <1 秒。全自动，无用户交互。
+- **WAF**：整条 Python 流程总计 <1 秒（无 LLM 调用）。
+- **CDN**：全部 10 个 Python 阶段总计 <1 秒。全自动，不需要用户操作。
 
 影响因素：
 - **域名数量**不影响大部分阶段（Python 一次处理所有域名）。
@@ -193,15 +193,15 @@ aws acm request-certificate \
   --region us-east-1
 ```
 
-每个 distribution 从 `cert_arn_<san>` 这个 Terraform 变量读 ARN。在 `terraform/` 目录下运行生成的 `resolve-certs.py`，它会列出你在 us-east-1 已签发的证书，按 SAN 覆盖匹配到每个域名，把 ARN 写进该域名自己的 `domains/<san>/certs.auto.tfvars.json`——这是工具独占、Terraform 自动加载的文件（纯 JSON，不解析 HCL，所以不会碰你自己文件里的注释或 heredoc）。已有的值只在仍然有效（仍是 ISSUED、且仍覆盖该 host）时才复用；失效的 ARN（证书过期/删除，或 SAN 不再覆盖）会被删除并重新匹配。哪个域名没有能覆盖它的证书，就删掉可能残留的旧文件并停下来列出要签什么——所以 BLOCKED 时是真正 fail-closed。想改某个选择，就在该域名目录 apply 时加 `-var 'cert_arn_<san>=arn:...'`，不要去改生成的 JSON。`cert_arn_<san>` 为空时 `terraform plan` 会失败，并提示这个域名到底需要哪种 SAN 覆盖。
+每个 distribution 从 `cert_arn_<san>` 这个 Terraform 变量读 ARN。在 `terraform/` 目录下运行生成的 `resolve-certs.py`，它会列出你在 us-east-1 已签发的证书，按 SAN 覆盖匹配到每个域名，把 ARN 写进该域名自己的 `domains/<san>/certs.auto.tfvars.json`。这个文件由工具专用，Terraform 会自动加载。文件是纯 JSON，脚本不解析 HCL，所以不会碰你自己文件里的注释或 heredoc。已有的值只有仍然有效（仍是 ISSUED、且仍覆盖该域名）才会复用。失效的 ARN（证书过期/删除，或 SAN 不再覆盖）会被删除并重新匹配。哪个域名没有证书能覆盖，脚本就删掉可能残留的旧文件，停下来列出要签什么，所以 BLOCKED 时是真正 fail-closed。想换证书，就在该域名目录 apply 时加 `-var 'cert_arn_<san>=arn:...'`，不要去改生成的 JSON。`cert_arn_<san>` 为空时 `terraform plan` 会失败，并提示这个域名到底需要哪种 SAN 覆盖。
 
 </details>
 
 <details>
 <summary>本工具不配置的内容</summary>
 
-- **CloudFront 访问日志** — 涉及 S3 桶决策，超出迁移范围。如需要，自行在 `main.tf` 中添加 `logging_config`。
-- **DNS 切换** — 创建了 distribution 但不修改 DNS 记录。
+- **CloudFront 访问日志**：要先决定 S3 桶怎么用，超出迁移范围。如需要，自行在 `main.tf` 中添加 `logging_config`。
+- **DNS 切换**：会创建 distribution，但不修改 DNS 记录。
 
 </details>
 
@@ -214,13 +214,13 @@ aws acm request-certificate \
 - **每账号每区域 IP set 数量**：100（软限制，可申请提额）
 - **每账号每区域 WebACL 数量**：100（软限制）
 
-Pipeline 默认生成 2 个 WebACL，用 rule-group overflow packer 把超出的速率规则和 IP set 引用移入被引用的 rule group，从而保持在 10 条速率规则 / 50 条引用的硬上限内（rule group 内的引用不计入这两个上限）。在 `--force-split` 模式下，当 inline IP set 超过 100 时启用跨规则 IP set 去重。生成的部署手册包含 Quota Usage 表格。详见 [为什么用 CloudFormation](./docs/why-cloudformation_CN.md)。
+WAF 流程默认生成 2 个 WebACL。超出的速率规则和 IP set 引用会移到规则组，由 WebACL 引用，这样每个 WebACL 都在 10 条速率规则 / 50 条引用的硬上限内（规则组里的引用不计入这两个上限）。在 `--force-split` 模式下，内联 IP set 超过 100 个时，会跨规则去重。生成的部署手册包含 Quota Usage 表格。详见 [为什么用 CloudFormation](./docs/why-cloudformation_CN.md)。
 
 </details>
 
 ## 获取备份
 
-如果你还没有备份，使用 `backup/` 里自带的脚本：
+还没有备份的话，用 `backup/` 里自带的脚本：
 
 ```bash
 cd backup
@@ -229,20 +229,20 @@ cp config.example config
 ./cloudflare_backup.sh          # macOS/Linux；Windows 用户通过 WSL 运行
 ```
 
-这会生成 `<zone>/<timestamp>/` 和 `account/<timestamp>/` 目录——那个父目录就是你要交给转换器的路径。你的凭据只存在本地 `config` 文件里，AI agent 绝不会读取或索取。
+脚本会生成 `<zone>/<timestamp>/` 和 `account/<timestamp>/` 目录，把它们的父目录路径交给转换器就行。你的凭据只存在本地 `config` 文件里，AI agent 绝不会读取或索取。
 
-备份脚本就在 `backup/` 目录里——它是本仓库的一部分，无需另行安装或克隆。
+备份脚本是本仓库的一部分，无需另行安装或克隆。
 
 ## 如何运行
 
-**无需安装。** 脚本会自定位，从你克隆仓库的任何位置都能运行。
+**无需安装。** 脚本会自己找到所在位置，仓库克隆到哪里都能运行。
 
-- **基于 skill 的 agent**（Kiro CLI、Claude Code）：会自动发现 `converter/SKILL.md`——直接开始对话、描述需求即可。
-- **其他任何 agent**（Codex、Cursor 等）：让它读取 `AGENTS.md`（很多工具会自动读取）并按其操作。
+- **基于 skill 的 agent**（Kiro CLI、Claude Code）：会自动发现 `converter/SKILL.md`，直接开始对话、描述需求即可。
+- **其他 agent**（Codex、Cursor 等）：让它读取 `AGENTS.md`（很多工具会自动读取），照着做。
 
-agent 会建立三个路径——`$REPO`（克隆目录）、`$OUT`（你选定的输出工作目录）、`$CONFIG_PATH`（你的备份）——然后运行流程。输出写入 `$OUT`，绝不写进仓库内部。
+agent 会先设好三个路径，再运行流程：`$REPO`（克隆目录）、`$OUT`（你选定的输出工作目录）、`$CONFIG_PATH`（你的备份）。输出写入 `$OUT`，绝不写进仓库内部。
 
-高级用户可直接运行各流程阶段：都是 `converter/scripts/` 下的纯 Python/Bash 脚本。WAF pipeline 通过 `waf-pipeline.sh` 运行；CDN 各阶段是独立脚本。确切的调用顺序见 `converter/SKILL.md`。
+高级用户可以直接运行各个阶段，都是 `converter/scripts/` 下的纯 Python/Bash 脚本。WAF 流程通过 `waf-pipeline.sh` 运行，CDN 各阶段是独立脚本。确切的调用顺序见 `converter/SKILL.md`。
 
 ## 更多信息
 

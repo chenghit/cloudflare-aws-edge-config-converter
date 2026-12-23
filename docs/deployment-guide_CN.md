@@ -13,7 +13,7 @@
 └── cloudflare-to-aws-cdn/
 ```
 
-先部署 WAF，再部署 CDN。CDN 配置要引用 WebACL，所以 WebACL 得先建好。
+先部署 WAF，再部署 CDN。CDN 配置要引用 WebACL，WebACL 得先建好。
 
 ## WAF Pipeline 输出
 
@@ -43,11 +43,11 @@ aws cloudformation deploy \
 ### WAF 注意事项
 
 - `Scope: CLOUDFRONT` 的 WAF 资源必须在 `us-east-1`。
-- **默认生成两个 Web ACL**——`waf-website`（搜索引擎标签 + Anti-DDoS challenge + always-on challenge）和 `waf-api-file`（Anti-DDoS challenge 禁用，block 灵敏度 MEDIUM）。rule-group overflow packer 把超出的规则移入被引用的 rule group，让每个 WebACL 保持在硬上限内（10 条速率规则、50 条引用语句）——因此引用超过 50 不再强制 per-domain 拆分。
-- **`--force-split`**：如需按其他理由拆分，可生成每个代理域名一个 WebACL，同样走这个 packer。
-- 若某 WebACL 的 WCU 超过 5000 硬上限，或单条规则复杂到无法装入一个 rule group，工具仍会写出模板但报告 `STATUS: BLOCKED`——**不要**部署，请简化相关规则后重跑。
-- **可选的部署前校验**：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会用 AWS `CheckCapacity` 核对每个 rule group 声明的 `Capacity`。WCU 数字是本地算的，有 profile 的话建议跑一次；没有就直接部署。
-- 所有托管规则使用 Count 模式做初始监控。确认没有误报后再切换到 Block。
+- 默认生成两个 Web ACL：`waf-website`（搜索引擎标签 + Anti-DDoS challenge + always-on challenge）和 `waf-api-file`（Anti-DDoS challenge 禁用，block 灵敏度 MEDIUM）。AWS 对每个 WebACL 有硬上限：10 条速率规则、50 条引用语句。超出的规则会移到规则组，由 WebACL 引用，这样每个 WebACL 都不超限。引用超过 50 条，也不再需要按域名拆分 WebACL。
+- 出于其他考虑想按域名拆分 WebACL，可以加 `--force-split`，每个代理域名生成一个 WebACL。超出的规则同样会移到规则组。
+- WebACL 的 WCU 超过 5000 硬上限，或者单条规则太复杂、一个规则组装不下时，工具仍会写出模板，但会报告 `STATUS: BLOCKED`。这时**不要**部署，先简化相关规则再重跑。
+- 可选的部署前校验：`python3 converter/scripts/waf-verify-wcu.py <output_dir> --profile <aws-profile>` 会用 AWS `CheckCapacity` 核对每个规则组声明的 `Capacity`。WCU 数字是本地算的，有 profile 的话建议跑一次；没有就直接部署。
+- 托管规则一开始全部是 Count 模式，只做监控。确认没有误报后再切换到 Block。
 - 要让 distribution 受 WAF 保护，把 WebACL 的 ARN 填到该域名 `main.tf` 里 `module` 块的 `web_acl_id`。报告里有现成命令。`aws wafv2 associate-web-acl` 不支持 CloudFront。
 - 报告列出了部分转换和没有转换的规则。部署前请先读[部分转换的规则](./limitations_CN.md#部分转换的规则)。
 
@@ -82,7 +82,7 @@ cloudflare-to-aws-cdn/
 
 ### CDN 部署顺序
 
-CDN 输出使用独立的 Terraform root modules。**按这个顺序部署：**
+CDN 输出是一组互相独立的 Terraform root module。**按这个顺序部署：**
 
 #### 第 1 步：部署共享 policies
 
@@ -93,7 +93,7 @@ terraform plan
 terraform apply
 ```
 
-这会创建所有去重后的 CloudFront cache policies、origin request policies 和 response headers policies。域名 module 通过 `data` source 按名称查找这些 policies——所以必须在部署任何域名之前先部署它们。
+这一步创建去重后的全部 CloudFront cache policies、origin request policies 和 response headers policies。各域名的 module 用 `data` source 按名称查找这些 policies，必须先有 policies，才能部署域名。
 
 #### 第 2 步：部署各域名
 
@@ -106,13 +106,13 @@ terraform plan    # 检查一下：origins、cache policies、function associati
 terraform apply
 ```
 
-每个域名重复上面的步骤。域名之间互相独立——部署或修改一个不影响其他的。
+每个域名重复上面的步骤。部署或修改某个域名，不影响其他域名。
 
-Lambda@Edge origin-response 函数（用于 default-cache-behavior 的 TTL）是全自动的——scaffold 生成了 IAM role、archive、Lambda 函数和 `main.tf` 中的 `qualified_arn` 引用。不需要手动替换 ARN。这也是本工具唯一生成的 Lambda@Edge：没有 origin-request 函数，也没有 viewer 事件的 Lambda@Edge——viewer 逻辑只用 CloudFront Functions，超过 10 KB 硬限制的 CFF 会报告 `SIZE_EXCEEDED` 让你简化/拆分规则，绝不拆分到 Lambda@Edge。
+Lambda@Edge origin-response 函数（用于 default-cache-behavior 的 TTL）是全自动的。IAM role、archive、Lambda 函数和 `main.tf` 里的 `qualified_arn` 引用都由 scaffold 生成，不用手动替换 ARN。本工具只生成这一种 Lambda@Edge，没有 origin-request 函数，也没有 viewer 事件的 Lambda@Edge。viewer 逻辑只用 CloudFront Functions（CFF）。CFF 超过 10 KB 硬限制时会报告 `SIZE_EXCEEDED`，需要你简化或拆分 Cloudflare 规则。工具绝不会把这部分逻辑移到 Lambda@Edge。
 
 #### 第 3 步：灌入 KVS 数据（如果有的话）
 
-如果某个域名有 `kvs-data.json`，KVS store 由 Terraform 创建，但数据需要单独灌入。每个有 KVS 的域名都有生成好的 `seed-kvs.py` 脚本：
+域名目录里有 `kvs-data.json` 时，Terraform 只创建 KVS store，数据要单独灌入。有 KVS 的域名都带一个生成好的 `seed-kvs.py` 脚本：
 
 ```bash
 cd cloudflare-to-aws-cdn/terraform/domains/cdn_example_com
@@ -123,14 +123,14 @@ python3 seed-kvs.py
 
 #### 第 4 步：验证部署
 
-每个域名都有生成好的 `test-cdn-rules.py` 脚本用于部署后验证。用 CloudFront distribution 域名运行：
+每个域名都有生成好的 `test-cdn-rules.py` 脚本，部署后用它验证。参数填 CloudFront distribution 域名：
 
 ```bash
 cd cloudflare-to-aws-cdn/terraform/domains/cdn_example_com
 python3 test-cdn-rules.py d111111abcdef8.cloudfront.net
 ```
 
-脚本使用 curl 测试重定向、错误页面、批量重定向和响应头。需要手动测试的项目（IP 规则、地理条件、origin 切换）会列为 SKIP 并附带说明。
+脚本用 curl 测试重定向、错误页面、批量重定向和响应头。需要手动测试的项目（IP 规则、地理条件、origin 切换）会列为 SKIP，并附上说明。
 
 #### 第 5 步：更新 DNS
 
@@ -143,9 +143,9 @@ python3 test-cdn-rules.py d111111abcdef8.cloudfront.net
 
 ### CDN 注意事项
 
-- **部署前先看 `migration-report.html`**。没有转换的内容、转换后行为不同的内容，都列在里面。
-- **`ir/` 目录仅用于调试。** 部署不需要它。里面是转换过程中用到的中间表示和验证报告。
-- **共享 module（`modules/cloudfront_distribution/`）别改。** 它是通用 wrapper——所有域名特定配置都在各域名的 `main.tf` 里。
-- **CloudFront Functions 有 10KB 硬大小限制。** 即使压缩后仍超限，则整个域名会报告 `SIZE_EXCEEDED` 交由人工处理——工具不会把 viewer 逻辑拆到 Lambda@Edge（viewer 事件只用 CloudFront Functions）。请简化/拆分该 host 的 Cloudflare 规则，或删除放不下的规则。
-- **CloudFront KVS 默认配额是每账户 50 个 store。** 如果超过 50 个域名用了 bulk redirects，部署前先[申请配额提升](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。
-- **Lambda@Edge IAM role 可能在 `terraform destroy` 后残留。** 边缘副本是异步清理的（可能需要几小时）。如果销毁后重新部署，可能需要 `terraform import` 已有 role。详见[故障排除](./troubleshooting_CN.md)。
+- 部署前先看 `migration-report.html`。没有转换的内容、转换后行为不同的内容，都列在里面。
+- `ir/` 目录仅用于调试，部署用不到。里面是转换过程中用到的中间表示和验证报告。
+- **共享 module（`modules/cloudfront_distribution/`）别改。** 它是通用 wrapper，各域名自己的配置都在各自的 `main.tf` 里。
+- **CloudFront Functions 有 10KB 硬大小限制。** 压缩后仍然超限的，整个域名会报告 `SIZE_EXCEEDED`，需要你手动处理。工具不会把 viewer 逻辑移到 Lambda@Edge，viewer 事件只用 CloudFront Functions。请简化或拆分该域名的 Cloudflare 规则，或删除放不下的规则。
+- **CloudFront KVS 默认配额是每账户 50 个 store。** 用 bulk redirects 的域名超过 50 个时，部署前先[申请配额提升](https://docs.aws.amazon.com/servicequotas/latest/userguide/request-quota-increase.html)。
+- **Lambda@Edge IAM role 可能在 `terraform destroy` 后残留。** 边缘副本是异步清理的（可能需要几小时）。销毁后重新部署时，可能要先 `terraform import` 已有的 role。详见[故障排除](./troubleshooting_CN.md)。

@@ -2,13 +2,13 @@
 
 # Why Not cf-terraforming?
 
-[cf-terraforming](https://github.com/cloudflare/cf-terraforming) is Cloudflare's official tool for exporting configurations to Terraform. While it's excellent for Terraform-based infrastructure management, it's fundamentally incompatible with this migration tool.
+[cf-terraforming](https://github.com/cloudflare/cf-terraforming) is Cloudflare's official tool for exporting configurations to Terraform. It's excellent for Terraform-based infrastructure management, but it's fundamentally incompatible with this migration tool.
 
 ## The Core Problem: Unpredictable File Structure
 
-This tool's AI skills depend on a **predictable file structure** — fixed directory layout, fixed file names (`WAF-Custom-Rules.txt`, `Rate-limits.txt`, `IP-Lists.txt`, etc.). Skills use these known paths to trigger workflows and locate configuration data.
+This tool's AI skills depend on a predictable file structure: fixed directory layout and fixed file names (`WAF-Custom-Rules.txt`, `Rate-limits.txt`, `IP-Lists.txt`, etc.). Skills use these known paths to trigger workflows and locate configuration data.
 
-cf-terraforming requires users to **manually specify output file names and paths** for each resource type:
+cf-terraforming requires users to manually specify output file names and paths for each resource type:
 
 ```bash
 cf-terraforming generate --resource-type cloudflare_ruleset --zone $ZONE_ID > my-waf-rules.tf
@@ -18,13 +18,13 @@ cf-terraforming generate --resource-type cloudflare_rate_limit --zone $ZONE_ID >
 ```
 
 This means:
-- **File names are arbitrary** — one user might name it `waf.tf`, another `my-rules.tf`
-- **Directory structure is arbitrary** — files could be in one directory, nested, or scattered
-- **No standard layout** — every user's export looks different
+- File names are arbitrary. One user might name it `waf.tf`, another `my-rules.tf`
+- Directory structure is arbitrary. Files could be in one directory, nested, or scattered
+- There is no standard layout. Every user's export looks different
 
-AI skills cannot reliably activate or locate configuration data when the file structure is unpredictable. The skill would need to ask "where did you put your files?" and "what did you name them?" — defeating the purpose of automation.
+AI skills cannot reliably activate or locate configuration data when the file structure is unpredictable. The skill would need to ask "where did you put your files?" and "what did you name them?" That defeats the purpose of automation.
 
-**CloudflareBackup solves this** by producing a fixed, predictable structure every time:
+CloudflareBackup solves this by producing a fixed, predictable structure every time:
 
 ```
 example.com/2026-01-12/
@@ -36,11 +36,11 @@ example.com/2026-01-12/
 ├── ...
 ```
 
-One command, one structure, every time. Skills know exactly where to find each configuration type.
+One command produces the same structure every time. Skills know exactly where to find each configuration type.
 
 ## Secondary Issue: Still Requires API for Zone IDs
 
-cf-terraforming cannot discover zone IDs from domain names — you must call the Cloudflare API first:
+cf-terraforming cannot discover zone IDs from domain names. You must call the Cloudflare API first:
 
 ```bash
 # cf-terraforming cannot do this:
@@ -55,7 +55,7 @@ ZONE_ID=$(curl -s "https://api.cloudflare.com/client/v4/zones?name=example.com" 
 cf-terraforming generate --resource-type cloudflare_ruleset --zone $ZONE_ID
 ```
 
-If you're already calling the API to get zone IDs, CloudflareBackup can get zone IDs AND configuration data in one step.
+If you're already calling the API to get zone IDs, CloudflareBackup can get both zone IDs and configuration data in one step.
 
 ## Comparison
 
@@ -69,7 +69,7 @@ If you're already calling the API to get zone IDs, CloudflareBackup can get zone
 
 ## What cf-terraforming Is Actually For
 
-cf-terraforming is designed for **adopting Terraform to manage Cloudflare** — not for migrating away from Cloudflare:
+cf-terraforming is designed for adopting Terraform to manage Cloudflare, not for migrating away from Cloudflare:
 
 ```
 Use case: Manage Cloudflare via Terraform (continue using Cloudflare)
@@ -78,10 +78,10 @@ NOT for:  Migrate from Cloudflare to AWS
 
 ## Data Format Dependency
 
-Beyond file discovery, the conversion pipeline has Python scripts (Stages 3–7.6 in the CDN pipeline, plus WAF IP analysis) that parse and transform configuration data. These scripts are built specifically for the data structure produced by CloudflareBackup — which mirrors the raw JSON responses from Cloudflare's REST API. Field names, nesting, expression syntax, and array structures all follow the Cloudflare API schema directly.
+Beyond file discovery, the conversion pipeline has Python scripts (Stages 3–7.6 in the CDN pipeline, plus WAF IP analysis) that parse and transform configuration data. These scripts are built specifically for the data structure produced by CloudflareBackup, which mirrors the raw JSON responses from Cloudflare's REST API. Field names, nesting, expression syntax, and array structures all follow the Cloudflare API schema directly.
 
 The pipeline has not been designed or tested against cf-terraforming's HCL output, Terraform state files, or any other backup format. Supporting a different input format would require rewriting the ingestion layer in the preprocessing scripts (`cdn-preprocess.py`, `waf-analyze-ip.py`) that parse raw Cloudflare data into the pipeline's intermediate representation. Downstream scripts that operate on the IR would not need changes.
 
 ## The Bottom Line
 
-The incompatibility is not about HCL parsing (AI handles that fine) or data quality. It's about **file structure predictability** and **data format dependency** — the foundation that makes automated skill-based workflows possible.
+The incompatibility is not about HCL parsing (AI handles that fine) or data quality. It's about file structure predictability and data format dependency. They are the foundation that makes automated skill-based workflows possible.

@@ -27,23 +27,23 @@ The CDN pipeline converts these Cloudflare rule types to CloudFront equivalents:
 
 ### Conditional cache bypass
 
-CloudFront has no request-time "skip the cache" switch — the cache decision is fixed by the cache policy on a behavior, and behaviors are selected only by path (not by cookie/header/query). To convert a Cloudflare Cache Rule that conditionally bypasses cache (e.g. bypass when a `wordpress_logged_in` cookie is present, or `?test=true`), the tool emits a viewer-request CloudFront Function that, for matching requests, injects a header (`x-cf-cache-bypass`) with a per-request-unique value that is part of the cache key. Each matching request then gets a unique cache key → always a miss → always fetched from origin. This is a forced **miss**, not a true skip (the response is still stored, under a one-time key that's never reused), but the effect for the viewer is identical.
+CloudFront has no request-time "skip the cache" switch. The cache policy on a behavior fixes the cache decision, and CloudFront selects behaviors only by path, never by cookie, header or query. A Cloudflare Cache Rule can bypass the cache on a condition, e.g. when a `wordpress_logged_in` cookie is present, or on `?test=true`. To convert such a rule, the tool emits a viewer-request CloudFront Function. For matching requests, the function injects a header (`x-cf-cache-bypass`) whose value is unique per request, and that header is part of the cache key. Each matching request then gets a unique cache key, so it always misses and is always fetched from origin. This is a forced **miss**, not a true skip: the response is still stored, under a one-time key that's never reused. The effect for the viewer is identical.
 
-Supported bypass conditions: any field the converter can evaluate at the edge — cookies (`http.cookie`, `http.request.cookies["name"]`), named request headers (`http.request.headers["name"]`), named query args (`http.request.uri.args["name"]`), query / user-agent / path substrings, method, referer, and the geo/device `CloudFront-Viewer-*` fields — as an existence check or a scalar value comparison. (The bypass condition runs through the same CFF condition renderer as every other rule type, so whatever converts elsewhere converts here too.)
+A bypass condition can be an existence check or a scalar value comparison on any field the converter can evaluate at the edge: cookies (`http.cookie`, `http.request.cookies["name"]`), named request headers (`http.request.headers["name"]`), named query args (`http.request.uri.args["name"]`), query / user-agent / path substrings, method, referer, and the geo/device `CloudFront-Viewer-*` fields. The bypass condition runs through the same CFF condition renderer as every other rule type, so whatever converts elsewhere converts here too.
 
 Caveats:
-- The multi-value form `any(http.request.cookies["x"][*] == "v")` (and the header/arg equivalents) is **not** converted — it's reported non-convertible rather than guessed at.
-- Because the bypass writes into the cache key, it costs a CFF invocation on the behaviors it runs on and produces one-time cache entries for matching requests (harmless — they're never re-served and age out).
+- The multi-value form `any(http.request.cookies["x"][*] == "v")` (and the header/arg equivalents) is **not** converted. The tool reports it as non-convertible and does not guess.
+- The bypass costs a CFF invocation on the behaviors it runs on. Because it writes into the cache key, matching requests also produce one-time cache entries. These are harmless: they're never re-served and age out.
 
 ### Origin forwarding & Host override
 
-Cloudflare forwards the full request to origin; CloudFront strips everything not in the cache key unless an **origin request policy (ORP)** forwards it. Each behavior's ORP is chosen by this priority (all-or-nothing per domain, so a behavior never ends up under-forwarded relative to its CFF):
+Cloudflare forwards the full request to origin. CloudFront strips everything not in the cache key unless an **origin request policy (ORP)** forwards it. The tool chooses each behavior's ORP by the priority below. The choice is all-or-nothing per domain, so a behavior never ends up under-forwarded relative to its CFF:
 
 1. **S3 + OAC origin → no ORP.** OAC signs the request (SigV4); forwarding the viewer Host or arbitrary headers breaks the signature (403). CloudFront sets Host to the bucket domain itself.
 2. **Any behavior in the domain needs CloudFront native headers** (`CloudFront-Viewer-Country`, device flags, etc., because some rule reads them) → a **custom ORP** (`allViewerAndWhitelistCloudFront`) is attached to **every** non-S3 behavior of that domain. It forwards all viewer headers (including Host) **plus** the CloudFront-* native headers, so a CFF that reads a native header sees it on whichever behavior it runs on.
-3. **Otherwise → managed AllViewer** — forwards all viewer headers (including Host), matching Cloudflare's default.
+3. **Otherwise → managed AllViewer.** It forwards all viewer headers (including Host), which matches Cloudflare's default.
 
-A **Host override** (Cloudflare Origin Rule) does **not** change this choice — it's orthogonal. The origin Host is set in the CFF via `cf.updateRequestOrigin({hostHeader})`, whose explicit value wins over whatever Host the ORP forwards (verified live), so a behavior can both need native headers (→ custom ORP, which also forwards Host) **and** override the Host, with no conflict. There is no "Host override → drop the viewer Host" ORP (the old `AllViewerExceptHostHeader` choice was removed — it stranded non-matching requests and bought nothing, since `hostHeader` already wins).
+A **Host override** (Cloudflare Origin Rule) does **not** change this choice. The CFF sets the origin Host via `cf.updateRequestOrigin({hostHeader})`, and that explicit value wins over whatever Host the ORP forwards (verified live). So a behavior can need native headers (→ custom ORP, which also forwards Host) and override the Host at the same time, with no conflict. There is no "Host override → drop the viewer Host" ORP. The old `AllViewerExceptHostHeader` choice was removed: it stranded non-matching requests and bought nothing, since `hostHeader` already wins.
 
 ## CDN Pipeline — What Does NOT Get Converted
 
@@ -52,7 +52,7 @@ A **Host override** (Cloudflare Origin Rule) does **not** change this choice —
 | Item | Reason | Alternative |
 |------|--------|-------------|
 | Page Rules (legacy) | Deprecated by Cloudflare. Migrate to modern rule types first, then use this tool. | Cloudflare migration guide |
-| Snippets | JavaScript code running on Cloudflare's V8 runtime. While Snippets cannot use storage bindings (KV, D1, R2, DO), they can use `fetch()` (subrequests), `HTMLRewriter`, and `request.body` — none of which are available in CloudFront Functions. Snippets that only manipulate headers, URLs, and cookies are theoretically convertible, but these use cases are already covered by Cloudflare's declarative rule types (Redirect Rules, Transform Rules, etc.) which this tool does convert. Snippets that use `fetch()`, `HTMLRewriter`, or body access require Lambda@Edge. | Evaluate each Snippet individually. Simple header/URL logic → CloudFront Functions. `fetch()` or `HTMLRewriter` → Lambda@Edge. `request.cf.botManagement` → AWS WAF Bot Control. |
+| Snippets | JavaScript code running on Cloudflare's V8 runtime. While Snippets cannot use storage bindings (KV, D1, R2, DO), they can use `fetch()` (subrequests), `HTMLRewriter`, and `request.body`. None of these are available in CloudFront Functions. Snippets that only manipulate headers, URLs, and cookies are theoretically convertible, but Cloudflare's declarative rule types (Redirect Rules, Transform Rules, etc.) already cover these use cases, and this tool does convert those. Snippets that use `fetch()`, `HTMLRewriter`, or body access require Lambda@Edge. | Evaluate each Snippet individually. Simple header/URL logic → CloudFront Functions. `fetch()` or `HTMLRewriter` → Lambda@Edge. `request.cf.botManagement` → AWS WAF Bot Control. |
 | Workers | TypeScript/JavaScript with full Cloudflare platform bindings (KV, Durable Objects, R2, D1, Queues, etc.). Arbitrary business logic that requires understanding intent to rewrite. | Lambda@Edge for request/response processing. Complex Workers may need standalone Lambda behind CloudFront, or a full application rewrite. |
 | URL Normalization | CloudFront has no such setting. It normalizes the path on its own when it selects a cache behavior. | WAF rules get text transformations instead, see [URL path normalization in WAF rules](#url-path-normalization-in-waf-rules) |
 | Managed Transforms (except True-Client-IP and security headers) | Cloudflare-specific features. | CloudFront native equivalents where available |
@@ -80,17 +80,17 @@ A **Host override** (Cloudflare Origin Rule) does **not** change this choice —
 
 ### CORS with `credentials: true` and wildcard origin — NON_CONVERTIBLE
 
-A Cloudflare rule that sets `Access-Control-Allow-Origin: *` together with `Access-Control-Allow-Credentials: true` is **not converted** — the whole rule is reported `NON_CONVERTIBLE`.
+A Cloudflare rule that sets `Access-Control-Allow-Origin: *` together with `Access-Control-Allow-Credentials: true` is **not converted**. The whole rule is reported `NON_CONVERTIBLE`.
 
-The combination is forbidden by the WHATWG Fetch (CORS) standard: a browser rejects a credentialed response whose `Access-Control-Allow-Origin` is `*`. (CloudFront's Response Headers Policy does not itself reject the pair; the *browser* does. But emitting it would ship a response no browser accepts for a credentialed request.) There is no faithful CloudFront equivalent, so the tool surfaces it in the conversion report instead of guessing. Fix it at the source: set specific allowed origins (not `*`), or serve the correct per-origin CORS response from your origin.
+The WHATWG Fetch (CORS) standard forbids the combination: a browser rejects a credentialed response whose `Access-Control-Allow-Origin` is `*`. CloudFront's Response Headers Policy does not itself reject the pair, the browser does. But emitting it would ship a response no browser accepts for a credentialed request. There is no faithful CloudFront equivalent, so the tool lists the rule in the conversion report instead of guessing. Fix it at the source: set specific allowed origins (not `*`), or serve the correct per-origin CORS response from your origin.
 
-Earlier builds attempted a TLD-wildcard workaround (replacing `*` with `*.com`, `*.net`, … ~60 TLDs). **That workaround has been removed**. It silently changed CORS semantics and was not a faithful conversion.
+Earlier builds attempted a TLD-wildcard workaround (replacing `*` with `*.com`, `*.net`, … ~60 TLDs). That workaround has been removed. It silently changed CORS semantics and was not a faithful conversion.
 
 ### CloudFront Function size limit
 
-CloudFront Functions have a **hard** 10 KB size limit (not raisable via Service Quotas or AWS Support). Viewer events are CloudFront-Functions-only — this tool never falls back to Lambda@Edge for viewer-request/response, because L@E adds latency and per-request cost and changes the execution model.
+CloudFront Functions have a **hard** 10 KB size limit (not raisable via Service Quotas or AWS Support). The tool uses only CloudFront Functions for viewer events. It never falls back to Lambda@Edge for viewer-request/response, because L@E adds latency and per-request cost and changes the execution model.
 
-When a domain's `viewer_request.js` or `viewer_response.js` exceeds 10 KB, the tool minifies it; if it still exceeds the limit, the **whole domain** is reported `SIZE_EXCEEDED` for human intervention (a CFF can't be partially deployed, and request/response are one logical unit). The tool does not silently drop operations or hand-migrate them to Lambda@Edge. The options are to simplify or split the Cloudflare rules for that host, or drop rules that can't fit. (`origin_override` always stays in the CFF as `cf.updateRequestOrigin`. Lambda@Edge is used only for the default-cache-behavior TTL origin-response — never for viewer events, and never for custom errors.)
+When a domain's `viewer_request.js` or `viewer_response.js` exceeds 10 KB, the tool minifies it. If it still exceeds the limit, the **whole domain** is reported `SIZE_EXCEEDED` for human intervention, because a CFF can't be partially deployed and request/response are one logical unit. The tool does not silently drop operations or migrate them to Lambda@Edge. You can simplify or split the Cloudflare rules for that host, or drop rules that can't fit. `origin_override` always stays in the CFF as `cf.updateRequestOrigin`. Lambda@Edge is used only for the default-cache-behavior TTL origin-response, never for viewer events and never for custom errors.
 
 ### CloudFront quota limits
 
@@ -98,12 +98,12 @@ Quotas are labeled **soft** (raisable) or **hard** (must redesign). Most soft qu
 
 | Resource | Limit | Soft/Hard | What happens when exceeded |
 |----------|-------|-----------|---------------------------|
-| CloudFront Functions per account | 100 | Soft (Support case) | Content-hash dedup shares identical CFF across domains (e.g., 54 domains → 5 CFF). Checked post-dedup; warning in conversion report if still exceeded. This quota is **not** in Service Quotas — raise it via an AWS Support case, not the self-service console |
+| CloudFront Functions per account | 100 | Soft (Support case) | Content-hash dedup shares identical CFF across domains (e.g., 54 domains → 5 CFF). Checked post-dedup; warning in conversion report if still exceeded. This quota is **not** in Service Quotas. Raise it via an AWS Support case, not the self-service console |
 | Distributions per account | 500 | Soft | Warning (one distribution per proxied host) |
 | KeyValueStores per account | 50 | Soft | Warning (one per host needing KVS) |
-| Cache behaviors per distribution | 75 | Soft | Validation error + warning — raise via Service Quotas or reduce Cloudflare rules |
+| Cache behaviors per distribution | 75 | Soft | Validation error + warning. Raise via Service Quotas or reduce Cloudflare rules |
 | Custom cache/ORP/RHP policies per account | 20 each | Soft | Warning |
-| Cache policy headers / cookies / query strings (whitelist) | 10 each | Soft | Validation error + warning — the config won't deploy until raised via Service Quotas |
+| Cache policy headers / cookies / query strings (whitelist) | 10 each | Soft | Validation error + warning. The config won't deploy until raised via Service Quotas |
 | Origin request policy headers | 10 | Soft | Warning |
 | Combined query/header/cookie **name length** per policy | 1024 | Hard | Warning (cannot be raised) |
 | CloudFront Function size | 10 KB | Hard | Domain reported `SIZE_EXCEEDED` (see above) |
@@ -119,10 +119,10 @@ Quotas are labeled **soft** (raisable) or **hard** (must redesign). Most soft qu
 
 ### Regex limitations
 
-CloudFront path patterns only support `*` and `?` wildcards — no regex. When a Cloudflare rule uses a regex/complex path expression that cannot be mapped to a single wildcard pattern:
+CloudFront path patterns only support the `*` and `?` wildcards, with no regex. When a Cloudflare rule uses a regex/complex path expression that cannot be mapped to a single wildcard pattern:
 
-- **Cache Rules** (TTL / cache-key settings): a cache setting is applied to a specific behavior's cache policy, so its scope must be expressible as that behavior's path pattern. A scope that isn't (regex, a multi-field AND, a negated path) is recorded **non-convertible** and reported — it is not routed to a Lambda@Edge conditional-cache handler (that sink existed once, consumed nothing, and silently dropped rules; it was removed).
-- **Other rule types** (redirect, rewrite, header transform, cache **bypass**): these run in a CloudFront Function, which evaluates the full condition per-request. They land on the default `"*"` behavior with the condition rendered into the CFF JS (`request.uri`-based matching), so a regex/complex path still works — it just isn't a separate cache behavior.
+- **Cache Rules** (TTL / cache-key settings): a cache setting is applied to a specific behavior's cache policy, so its scope must be expressible as that behavior's path pattern. A scope that isn't (regex, a multi-field AND, a negated path) is recorded and reported as **non-convertible**. It is not routed to a Lambda@Edge conditional-cache handler (that sink existed once, consumed nothing, and silently dropped rules; it was removed).
+- **Other rule types** (redirect, rewrite, header transform, cache **bypass**): these run in a CloudFront Function, which evaluates the full condition per request. They land on the default `"*"` behavior, with the condition rendered into the CFF JS (`request.uri`-based matching). A regex/complex path still works, it just isn't a separate cache behavior.
 
 ### What happens to non-convertible items
 
@@ -196,7 +196,7 @@ By default Cloudflare normalizes the path before it evaluates rules. AWS WAF see
 
 ### Cloudflare Managed Lists (`$cf.*`)
 
-Cloudflare provides five **Managed IP Lists** — curated IP threat-intelligence feeds you reference in expressions like `ip.src in $cf.open_proxies`. They are Enterprise-only, Cloudflare-maintained, and **cannot be exported**, so there is no way to recreate them as an AWS IP set. A rule condition that uses one is therefore non-convertible:
+Cloudflare provides five **Managed IP Lists**. They are curated IP threat-intelligence feeds that you reference in expressions like `ip.src in $cf.open_proxies`. They are Enterprise-only, Cloudflare-maintained, and **cannot be exported**, so there is no way to recreate them as an AWS IP set. A rule condition that uses one is therefore non-convertible:
 
 | Cloudflare managed list | Closest AWS equivalent |
 |--------------------------|------------------------|
@@ -208,9 +208,9 @@ Cloudflare provides five **Managed IP Lists** — curated IP threat-intelligence
 
 How the tool handles a rule that references one:
 
-- The managed-list condition is **dropped** from that rule and recorded in the conversion report with the AWS equivalent above — it is not silently kept as an empty or literal match.
+- The managed-list condition is **dropped** from that rule and recorded in the conversion report with the AWS equivalent above. It is not silently kept as an empty or literal match.
 - If the managed list was **one branch** of the rule (e.g. `... and ip.src in $cf.vpn`), the rest of the rule still converts (the branch is removed, see [Partly converted rules](#partly-converted-rules)).
-- If it was the **entire** condition of a *rate* rule, the rate limit is kept but becomes unconditional (rate limiting is always convertible; only the managed-list scope-down is lost). If it was the entire condition of a *block/challenge* custom rule, that rule is dropped — the protection is instead covered by the **Amazon IP reputation** and **Anti-DDoS** managed rule groups the generated WebACL already includes. Review the report and, if you want tighter coverage, add the **Anonymous IP list** managed rule group after deployment.
+- If it was the **entire** condition of a *rate* rule, the rate limit is kept but becomes unconditional (rate limiting is always convertible; only the managed-list scope-down is lost). If it was the entire condition of a *block/challenge* custom rule, that rule is dropped. The **Amazon IP reputation** and **Anti-DDoS** managed rule groups that the generated WebACL already includes cover that protection instead. Review the report and, if you want tighter coverage, add the **Anonymous IP list** managed rule group after deployment.
 
 ### AWS WAF hard caps and how the tool fits them
 
@@ -220,17 +220,17 @@ AWS enforces several per-WebACL caps that **cannot** be raised (not even via Ser
 |-----|-------|-------------------------|
 | Rate-based rules per WebACL | 10 | Overflow rate-based rules are packed into referenced **rule groups** (≤4 each), which don't count against the 10. |
 | Reference statements per WebACL | 50 (IP-set + regex-set + rule-group + **managed-rule-group** references all count) | Overflow IP-set references are packed into rule groups; the WebACL pays 1 reference per group. |
-| WCU per WebACL | 5000 (over 1500 = extra charges until January 31, 2027; from February 1, 2027, WCU does not change the price, but over 2500 needs a limit increase through Service Quotas) | Calculated locally from the assembled template. If a WebACL exceeds 5000 the tool reports `STATUS: BLOCKED` — it cannot be reduced by packing, so you must simplify the rules. |
+| WCU per WebACL | 5000 (over 1500 = extra charges until January 31, 2027; from February 1, 2027, WCU does not change the price, but over 2500 needs a limit increase through Service Quotas) | Calculated locally from the assembled template. If a WebACL exceeds 5000 the tool reports `STATUS: BLOCKED`. Packing cannot reduce the WCU, so you must simplify the rules. |
 | Per rule group | ≤4 rate-based rules, ≤50 references, ≤5000 WCU | The packer fills a group up to ≤4 RBR / ≤50 refs and a **4500-WCU budget** (5000 cap minus a safety margin), then starts another group. |
 
-The packer preserves Cloudflare's fixed phase order (custom → rate → managed) and rewrites label keys to the correct form when a rule moves into a rule group. So the default output is **2 WebACLs** even for configs that reference far more than 50 IP sets — a per-host split is no longer forced by the 50-reference cap. A config is only undeployable (`STATUS: BLOCKED`, template still written for inspection) when a WebACL's WCU exceeds 5000 or a single rule is too complex to fit one rule group.
+The packer preserves Cloudflare's fixed phase order (custom → rate → managed) and rewrites label keys to the correct form when a rule moves into a rule group. So the default output is **2 WebACLs** even for configs that reference far more than 50 IP sets. The 50-reference cap no longer forces one WebACL per domain. A config is only undeployable (`STATUS: BLOCKED`, template still written for inspection) when a WebACL's WCU exceeds 5000 or a single rule is too complex to fit one rule group.
 
 ### Rate-limit semantics that change
 
-- **`mitigation_timeout` (block duration) is lost.** Cloudflare can block a client for a fixed period after a breach; AWS WAF only blocks while the trailing-window rate stays over the limit (unblocks ~≤30s after it drops). AWS has no equivalent, so this field is not carried through — the rate rule still converts (limit + window), only the fixed block duration is dropped. This whole-feature limitation is documented here; it is not called out per rule in the generated report.
-- **Low thresholds are scaled up, never dropped.** AWS's minimum rate limit is 10 per evaluation window ({60,120,300,600}s); a Cloudflare rate below that is scaled to the first legal window, with a 10/600s fallback. Slightly more permissive, noted in the report.
-- **Counters are per-WebACL-instance.** One WebACL attached to N CloudFront distributions shares one counter across them (matches Cloudflare's zone-wide intent). The tool does not merge distinct rate rules (a shared counter would throttle a client spreading across paths at a fraction of each rule's intended threshold).
-- **Some rate rules are dropped entirely (reported `NON_CONVERTIBLE`).** When a rate rule's counting semantics can't be reproduced by an AWS rate-based rule, the whole rule is reported for manual recreation instead of being converted to a wrong threshold. Three cases: `requests_to_origin` (Cloudflare counts only origin-bound / cache-miss requests, but a CloudFront-scoped WebACL runs before the cache and counts every request, so the same threshold trips far sooner), `counting_expression` (a separate counting expression has no AWS equivalent), and any aggregation whose characteristics are not a subset of `{ip.src, cf.colo.id}` containing `ip.src` (header/cookie/path/ASN keys would need RBR `CUSTOM_KEYS`, and a `cf.colo.id`-only or empty set has no per-source-IP key). Each such rule is listed in the report.
+- **`mitigation_timeout` (block duration) is lost.** Cloudflare can block a client for a fixed period after a breach. AWS WAF only blocks while the trailing-window rate stays over the limit (unblocks ~≤30s after it drops). AWS has no equivalent, so this field is not carried through. The rate rule still converts (limit + window), only the fixed block duration is dropped. This limitation applies to the whole feature, so it is documented here and not called out per rule in the generated report.
+- **Low thresholds are scaled up, never dropped.** AWS's minimum rate limit is 10 per evaluation window ({60,120,300,600}s). A Cloudflare rate below that is scaled to the first legal window, with a 10/600s fallback. The result is slightly more permissive and is noted in the report.
+- **Counters are per-WebACL-instance.** One WebACL attached to N CloudFront distributions shares one counter across them (matches Cloudflare's zone-wide intent). The tool does not merge distinct rate rules, because a shared counter would throttle a client spreading across paths at a fraction of each rule's intended threshold.
+- **Some rate rules are dropped entirely (reported `NON_CONVERTIBLE`).** When an AWS rate-based rule can't reproduce a rate rule's counting semantics, the whole rule is reported for manual recreation instead of being converted to a wrong threshold. There are three cases. `requests_to_origin`: Cloudflare counts only origin-bound / cache-miss requests, but a CloudFront-scoped WebACL runs before the cache and counts every request, so the same threshold trips far sooner. `counting_expression`: a separate counting expression has no AWS equivalent. The third case is any aggregation whose characteristics are not a subset of `{ip.src, cf.colo.id}` containing `ip.src`: header/cookie/path/ASN keys would need RBR `CUSTOM_KEYS`, and a `cf.colo.id`-only or empty set has no per-source-IP key. Each such rule is listed in the report.
 
 ## General Limitations
 
@@ -248,6 +248,6 @@ AI-generated configurations require manual review before production deployment. 
 
 ### Features not configured by this tool
 
-- **CloudFront access logging** — involves decisions (S3 bucket, log format, shared vs per-domain) outside migration scope
-- **Lambda@Edge origin-response** — this IS fully automated when a rule needs it (the default-cache-behavior TTL handler): the IAM role, archive, Lambda function, and `qualified_arn` reference in `main.tf` are all generated by the scaffold. The tool does **not** generate a Lambda@Edge origin-response for custom-error rules, and it does **not** generate CFF+KVS inline custom error pages (that path was retired). Custom error rules convert to native `custom_error_response` when CloudFront can express the status/path/remap, otherwise they are reported non-convertible (see the Custom Error rows above). There is no Lambda@Edge for viewer events either — a CFF over 10 KB is reported `SIZE_EXCEEDED` for human intervention, never split to L@E.
-- **DNS cutover** — the tool generates CloudFront distributions but does not modify DNS records. You must update DNS to point to CloudFront after verifying the configuration.
+- **CloudFront access logging**: involves decisions (S3 bucket, log format, shared vs per-domain) outside migration scope.
+- **Lambda@Edge origin-response**: this is fully automated when a rule needs it (the default-cache-behavior TTL handler). The scaffold generates the IAM role, archive, Lambda function, and `qualified_arn` reference in `main.tf`. The tool does **not** generate a Lambda@Edge origin-response for custom-error rules, and it does **not** generate CFF+KVS inline custom error pages (that path was retired). Custom error rules convert to native `custom_error_response` when CloudFront can express the status/path/remap, otherwise they are reported non-convertible (see the Custom Error rows above). There is no Lambda@Edge for viewer events either. A CFF over 10 KB is reported `SIZE_EXCEEDED` for human intervention, never moved to L@E.
+- **DNS cutover**: the tool generates CloudFront distributions but does not modify DNS records. You must update DNS to point to CloudFront after verifying the configuration.

@@ -18,12 +18,12 @@
    - For CDN analysis: mention "CDN configuration" or "CDN config"
 
 4. **Read the Report Before You Deploy**
-   - Open `migration-report.html` first and check "Partly converted rules". Those rules can match more or fewer requests than on Cloudflare. See [Limitations](./limitations.md#partly-converted-rules)
+   - Open `migration-report.html` first and check "Partly converted rules". Those rules can match more or fewer requests than on Cloudflare. See [Limitations](./limitations.md#partly-converted-rules).
 
 ## ❌ Avoid
 
 1. **Don't Mix Projects in One Conversation**
-   - Causes context confusion and hallucination
+   - Mixing them causes context confusion and hallucination
 
 2. **Don't Mix Rule Types in One Conversation**
    - Each pipeline (WAF vs CDN) has its own set of scripts. Both can run in one session since all scripts are deterministic Python.

@@ -2,13 +2,13 @@
 
 # 为何不用 cf-terraforming？
 
-[cf-terraforming](https://github.com/cloudflare/cf-terraforming) 是 Cloudflare 官方的 Terraform 导出工具。虽然它在 Terraform 管理 Cloudflare 方面很出色，但和本迁移工具根本不兼容。
+[cf-terraforming](https://github.com/cloudflare/cf-terraforming) 是 Cloudflare 官方的 Terraform 导出工具。用 Terraform 管理 Cloudflare，它很出色，但和本迁移工具根本不兼容。
 
 ## 核心问题：不可预测的文件结构
 
-本工具的 AI skills 依赖**可预测的文件结构**——固定的目录布局、固定的文件名（`WAF-Custom-Rules.txt`、`Rate-limits.txt`、`IP-Lists.txt` 等）。Skills 通过这些已知路径触发工作流并定位配置数据。
+本工具的 AI skills 依赖可预测的文件结构：目录布局固定，文件名也固定（`WAF-Custom-Rules.txt`、`Rate-limits.txt`、`IP-Lists.txt` 等）。Skills 靠这些已知路径触发工作流、定位配置数据。
 
-cf-terraforming 要求用户**手动指定每种资源类型的输出文件名和路径**：
+用 cf-terraforming 时，每种资源类型的输出文件名和路径都必须由用户手动指定：
 
 ```bash
 cf-terraforming generate --resource-type cloudflare_ruleset --zone $ZONE_ID > my-waf-rules.tf
@@ -18,13 +18,13 @@ cf-terraforming generate --resource-type cloudflare_rate_limit --zone $ZONE_ID >
 ```
 
 这意味着：
-- **文件名是任意的**——一个用户可能叫 `waf.tf`，另一个叫 `my-rules.tf`
-- **目录结构是任意的**——文件可能在一个目录、嵌套目录或分散各处
-- **没有标准布局**——每个用户的导出结果都不一样
+- 文件名是任意的，有人可能叫 `waf.tf`，有人叫 `my-rules.tf`
+- 目录结构是任意的，文件可能在一个目录、嵌套目录或分散各处
+- 没有标准布局，每个用户的导出结果都不一样
 
-当文件结构不可预测时，AI skills 无法可靠地激活或定位配置数据。Skill 需要问"你把文件放哪了？"和"你给文件起了什么名？"——这就失去了自动化的意义。
+文件结构不可预测，AI skills 就无法可靠地激活，也无法可靠地定位配置数据。Skill 得问"你把文件放哪了？"和"你给文件起了什么名？"，自动化就失去了意义。
 
-**CloudflareBackup 解决了这个问题**，每次都生成固定、可预测的结构：
+CloudflareBackup 解决了这个问题，每次都生成固定、可预测的结构：
 
 ```
 example.com/2026-01-12/
@@ -36,11 +36,11 @@ example.com/2026-01-12/
 ├── ...
 ```
 
-一条命令，一种结构，每次都一样。Skills 准确知道每种配置类型在哪里。
+一条命令，每次生成的结构都一样。每种配置类型在哪里，Skills 都准确知道。
 
 ## 次要问题：仍需 API 获取 Zone ID
 
-cf-terraforming 无法从域名发现 zone ID——你必须先调用 Cloudflare API：
+cf-terraforming 无法从域名查到 zone ID，你必须先调用 Cloudflare API：
 
 ```bash
 # cf-terraforming 做不到这个：
@@ -69,7 +69,7 @@ cf-terraforming generate --resource-type cloudflare_ruleset --zone $ZONE_ID
 
 ## cf-terraforming 的实际用途
 
-cf-terraforming 是为**用 Terraform 管理 Cloudflare** 设计的——不是为了从 Cloudflare 迁移走：
+cf-terraforming 是为用 Terraform 管理 Cloudflare 设计的，不是为了从 Cloudflare 迁移走：
 
 ```
 用途：用 Terraform 管理 Cloudflare（继续使用 Cloudflare）
@@ -78,10 +78,10 @@ cf-terraforming 是为**用 Terraform 管理 Cloudflare** 设计的——不是�
 
 ## 数据格式依赖
 
-除了文件发现之外，转换 pipeline 中有多个 Python 脚本（CDN pipeline 的 Stage 3–7.6，以及 WAF IP 分析）负责解析和转换配置数据。这些脚本完全针对 CloudflareBackup 产生的数据结构设计——即 Cloudflare REST API 的原始 JSON 响应格式。字段名、嵌套结构、表达式语法、数组结构都直接遵循 Cloudflare API schema。
+除了文件发现之外，转换 pipeline 中有多个 Python 脚本（CDN pipeline 的 Stage 3–7.6，以及 WAF IP 分析）负责解析和转换配置数据。这些脚本完全针对 CloudflareBackup 产生的数据结构设计，也就是 Cloudflare REST API 的原始 JSON 响应格式。字段名、嵌套结构、表达式语法、数组结构都直接遵循 Cloudflare API schema。
 
-Pipeline 没有针对 cf-terraforming 的 HCL 输出、Terraform state 文件或任何其他备份格式做设计或测试。支持不同的输入格式意味着需要重写预处理脚本（`cdn-preprocess.py`、`waf-analyze-ip.py`）中将 Cloudflare 原始数据解析为 pipeline 中间表示的部分。操作 IR 的下游脚本不需要改动。
+Pipeline 没有针对 cf-terraforming 的 HCL 输出、Terraform state 文件或任何其他备份格式做设计或测试。要支持别的输入格式，就得重写预处理脚本（`cdn-preprocess.py`、`waf-analyze-ip.py`）里的读取部分，也就是把 Cloudflare 原始数据解析成 pipeline 中间表示（IR）的那部分。操作 IR 的下游脚本不需要改动。
 
 ## 总结
 
-不兼容的原因不是 HCL 解析（AI 处理得很好）或数据质量。而是**文件结构的可预测性**和**数据格式的依赖**——这是基于 skill 的自动化工作流的基础。
+不兼容和 HCL 解析（AI 处理得很好）、数据质量都无关，原因在文件结构的可预测性和数据格式的依赖。基于 skill 的自动化工作流，就建立在这两点上。
