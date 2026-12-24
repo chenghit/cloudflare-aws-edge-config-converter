@@ -120,10 +120,10 @@ check("static rewrite emits real uri", emit(op),
 print("== #3-#6 bare-field dynamic values ==")
 op = first_op(_proc.process_redirect_rule(redirect_rule("true", target_expr="http.request.uri"), {}, ""))
 check("bare-field redirect resolves accessor", emit(op),
-      expect_substr="request.uri", forbid_substr="'http.request.uri'")
+      expect_substr="value: _uri()", forbid_substr="'http.request.uri'")
 op = first_op(_proc.process_rewrite_rule(rewrite_rule("true", path_expr="http.request.uri"), {}, ""))
 check("bare-field rewrite resolves accessor", emit(op),
-      expect_substr="request.uri = request.uri", forbid_substr="'http.request.uri'")
+      expect_substr="request.uri = _uri()", forbid_substr="'http.request.uri'")
 # round-21: a bare ip.src has result type `ip`, not string — Cloudflare requires to_string(ip.src)
 # to use it as a header value. The bare form is now NON_CONVERTIBLE; the wrapped form converts.
 op = first_op(_proc.process_request_header_transform(
@@ -182,7 +182,7 @@ check("AND w/ unmapped -> non_convertible (no silent widening)",
       expect_substr="non_convertible")
 r = first_op(cond_result('http.host eq "x.com" or cf.bot_management.score gt 30'))
 check("OR w/ unmapped -> drops branch, keeps host", str(r.get("condition")),
-      expect_substr="'field': 'host'", forbid_substr="bot_management")
+      expect_substr="'field': 'host'", forbid_substr="'field': 'cf.bot_management")
 
 print("== no-regression: function-wrapped expressions still work ==")
 op = first_op(_proc.process_redirect_rule(
@@ -217,9 +217,9 @@ print("== #1 full_uri (contains/eq/no-scheme wildcard) -> real match, not false 
 check("full_uri contains reconstructs URL", redirect_cond_js('http.request.full_uri contains "/admin"'),
       expect_substr="request.headers.host.value", forbid_substr="false")
 check("full_uri eq reconstructs URL", redirect_cond_js('http.request.full_uri eq "https://x.com/p"'),
-      expect_substr=".value + request.uri", forbid_substr="false")
+      expect_substr=".value + _uri()", forbid_substr="false")
 check("full_uri no-scheme wildcard reconstructs URL", redirect_cond_js('http.request.full_uri wildcard "*/admin/*"'),
-      expect_substr="request.uri", forbid_substr="=== 'false'")
+      expect_substr=".value + _uri()", forbid_substr="=== 'false'")
 check("full_uri scheme wildcard still host/path split (control)",
       redirect_cond_js('http.request.full_uri wildcard "https://x.com/admin/*"'),
       expect_substr="startsWith('/admin/')")
@@ -381,7 +381,7 @@ op = first_op(_proc.process_redirect_rule(
     redirect_rule("true", target_url="https://x.com/new", status=301, preserve_qs=True), {}, ""))
 js = req_js(op)
 check("preserve_qs appends _qs(request.querystring)", js, expect_substr="_qs(request.querystring)")
-check("preserve_qs picks ? vs & delimiter", js, expect_substr="indexOf('?')")
+check("preserve_qs replaces the target's own query", js, expect_substr=".split('?')[0]")
 op = first_op(_proc.process_redirect_rule(
     redirect_rule("true", target_url="https://x.com/new", status=301), {}, ""))
 check("no preserve_qs stays simple", emit(op), forbid_substr="indexOf('?')")
@@ -479,7 +479,7 @@ _v, _j = _pe("ip.src.is_in_european_union eq false")
 check("is_eu eq false -> Python False", _v, expect_substr="False")
 check("is_eu eq false renders the false comparison", _j, expect_substr="=== false")
 _v, _j = _pe("ip.src.is_in_european_union ne true")
-check("is_eu ne true renders the not-equal comparison", _j, expect_substr="!== true")
+check("is_eu ne true renders the not-equal comparison", _j, expect_substr="!(isEU)")
 # CONTROL: a QUOTED "true" stays a STRING value — the fix only affects UNQUOTED true/false.
 _v, _j = _pe('http.host eq "true"')
 check("quoted \"true\" stays a STRING value (not coerced to bool)", _v, expect_substr="'true'")
@@ -586,7 +586,7 @@ check("not(un-evaluable) stays false (no fail-open)",
 check("not(A or un-evaluable) fails closed (finding #1)",
       _gen.condition_to_js({"logic": "not", "item": {"logic": "or", "parts": [
           {"field": "uri.path", "op": "eq", "value": "/a"},
-          {"field": "continent", "op": "eq", "value": "EU"}]}}, "lambda"),
+          {"field": "subdivision_2", "op": "eq", "value": "x"}]}}, "cff"),
       expect_substr="false", forbid_substr="!(")
 # #6: a real OR whose rendered form starts with a `/*` regex and ends in
 # `=== false` must NOT be misread as a never-match sentinel and collapsed.
@@ -624,11 +624,7 @@ for _e in ['http.host in $hostlist or http.request.uri.path eq "/a"',
     check(f"{_e[:28]} -> non_convertible",
           _r.get("type", "") if isinstance(_r, dict) else "list", expect_substr="non_convertible")
 
-print("== S7: continent/is_eu unmappable in Lambda@Edge target ==")
-check("lambda continent -> false", _gen.condition_to_js({"field": "continent", "op": "eq", "value": "EU"}, "lambda"),
-      expect_substr="false")
-check("lambda is_eu -> false", _gen.condition_to_js({"field": "is_eu", "op": "eq", "value": True}, "lambda"),
-      expect_substr="false")
+print("== S7: continent in a negated condition ==")
 check("(a) NOT(continent) still triggers KVS provisioning",
       str(_parser.extract_kvs_triggers({"logic": "not", "item": {"field": "continent", "op": "eq", "value": "EU"}})),
       expect_substr="needs_continent")
@@ -737,18 +733,6 @@ check("host AND ext is NOT fan-out-eligible",
               {"field": "uri.path.extension", "op": "in", "value": ["pdf", "jpg"]}]})),
       expect_substr="False")
 
-print("== U1: cache OR-split reads the structured condition ==")
-# an OR of two path leaves → splits into per-path list
-check("OR of two paths splits",
-      str(_pre._try_split_or_cache_paths({"logic": "or", "parts": [
-          {"field": "uri.path", "op": "eq", "value": "/a"},
-          {"field": "uri.path", "op": "eq", "value": "/b"}]})),
-      expect_substr="/a")
-# a non-OR condition is not splittable (returns None → routed elsewhere)
-check("non-OR condition not splittable",
-      str(_pre._try_split_or_cache_paths({"field": "uri.path", "op": "eq", "value": "/a"})),
-      expect_substr="None")
-
 # ── classifier alignment: every CF_FIELD_MAP value must be handled somewhere ──
 print("== invariant: every mapped field is classifiable (no silent drift) ==")
 _PREAMBLE = _gen._PREAMBLE_FIELDS
@@ -757,7 +741,7 @@ _SPECIAL = {"full_uri", "cookie"}  # reconstructed, not a single accessor
 unclassified = []
 for short in sorted(set(_parser.CF_FIELD_MAP.values())):
     handled = (short in _gen.CFF_ACCESSORS or short in _gen.RESPONSE_ACCESSORS
-               or short in _gen.LAMBDA_ACCESSORS or short in _PREAMBLE
+               or short in _PREAMBLE
                or short in _parser.UNMAPPABLE_FIELDS or short in _SPECIAL)
     if not handled:
         unclassified.append(short)
@@ -767,12 +751,12 @@ check("no CF_FIELD_MAP value is unclassified", str(unclassified),
 print("== V (round 8): host-strip, dead-sink, lambda/kvs, empty-OR ==")
 # A: redundant host condition is stripped after host-routing
 check("host-only strips to unconditional ({always:True}, not None)",
-      str(_pre._strip_host_condition({"field": "host", "op": "eq", "value": "x"})),
+      str(_pre._strip_host_condition({"field": "host", "op": "eq", "value": "x"}, "x")),
       expect_substr="'always': True")
 check("host AND path strips to just path",
       str(_pre._strip_host_condition({"logic": "and", "parts": [
           {"field": "host", "op": "eq", "value": "x"},
-          {"field": "uri.path", "op": "eq", "value": "/api"}]})),
+          {"field": "uri.path", "op": "eq", "value": "/api"}]}, "x")),
       expect_substr="'field': 'uri.path'")
 # B: single-path gate rejects extension-eq (→*), accepts extension-in-one
 check("ext eq is not single-path (would be site-wide)",
@@ -781,9 +765,7 @@ check("ext eq is not single-path (would be site-wide)",
 check("ext in [one] is single-path",
       str(_pre._cache_cond_is_single_path({"field": "uri.path.extension", "op": "in", "value": ["pdf"]})),
       expect_substr="True")
-# C: lambda in_kvs fails closed (no undefined kvsHandle)
-check("lambda in_kvs -> false", _gen.condition_to_js({"field": "ip.src", "op": "in_kvs", "value": "deny"}, "lambda"),
-      expect_substr="false")
+# C
 check("cff in_kvs still works", _gen.condition_to_js({"field": "ip.src", "op": "in_kvs", "value": "deny"}, "cff"),
       expect_substr="kvsHandle.exists")
 # F: empty OR fails closed (was None = fires always)
@@ -813,23 +795,29 @@ check("W-H1 include OR exclude: on a", str(_applies_expr('http.host eq "a.com" o
 check("W-H1 include OR exclude: not on b", str(_applies_expr('http.host eq "a.com" or http.host ne "b.com"', "b.com")), expect_substr="False")
 check("W-H1 include OR exclude: on c", str(_applies_expr('http.host eq "a.com" or http.host ne "b.com"', "c.com")), expect_substr="True")
 
-# H2: strip ONLY host leaves the ROUTER consumed (eq/in/ne/not_in). A live host
-# PREDICATE (len(host), host contains ...) is NOT consumed -> must be KEPT, or
-# the predicate is silently dropped (fail-open). This is the exact bug the e2e
-# test caught that the old "strip any host leaf" logic introduced.
+# H2: a host leaf goes away only when it is true or false for every request of the
+# distribution. Anything else must be KEPT, or it is silently dropped (fail-open).
 check("W-H2 negated identity host strips (router consumed it)",
-      str(_pre._strip_host_condition({"field": "host", "op": "not_eq", "value": "x.com"})),
+      str(_pre._strip_host_condition({"field": "host", "op": "not_eq", "value": "x.com"}, "y.com")),
       expect_substr="'always': True")
 check("W-H2 len(host) predicate is KEPT (router did NOT consume it)",
-      str(_pre._strip_host_condition({"field": "host", "op": "gt", "value": 5, "size_check": True})),
+      str(_pre._strip_host_condition({"field": "host", "op": "gt", "value": 5, "size_check": True}, "y.com")),
       expect_substr="'size_check': True", forbid_substr="always")
-check("W-H2 host contains predicate is KEPT",
-      str(_pre._strip_host_condition({"field": "host", "op": "contains", "value": "x"})),
-      expect_substr="'op': 'contains'", forbid_substr="always")
+_HC = {"field": "host", "op": "contains", "value": "x"}
+check("W-H2 host contains is decided by the DNS name",
+      str([_pre._strip_host_condition(_HC, h) for h in ("x.com", "y.com")]),
+      expect_substr="[{'always': True}, {'always': False}]")
+check("W-H2 host contains is KEPT for a wildcard DNS name",
+      str(_pre._strip_host_condition(_HC, "*.y.com")), expect_substr="'op': 'contains'", forbid_substr="always")
+check("W-H2 starts_with / ends_with / matches are decided by the DNS name",
+      str([_pre._strip_host_condition({"field": "host", "op": o, "value": v}, "a.y.com")["always"]
+           for o, v in (("starts_with", "a."), ("starts_with", "y"), ("ends_with", ".y.com"),
+                        ("ends_with", "a"), ("matches", "^a\\."), ("matches", "^y"))]),
+      expect_substr="[True, False, True, False, True, False]")
 check("W-H2 len(host) AND path keeps BOTH (only routing-host conjuncts strip)",
       str(_pre._strip_host_condition({"logic": "and", "parts": [
           {"field": "host", "op": "gt", "value": 5, "size_check": True},
-          {"field": "uri.path", "op": "eq", "value": "/p"}]})),
+          {"field": "uri.path", "op": "eq", "value": "/p"}]}, "y.com")),
       expect_substr="'size_check': True")
 
 # C1: len() -> .length, lower()/upper() -> .toLowerCase()/.toUpperCase(), via
@@ -1206,7 +1194,7 @@ check("host filter never more restrictive than truth (0 silent-drops)", str(_o_v
 
 # ── PROPERTY TEST: no fail-open across ALL small condition trees ─────────────
 # Enumerate every condition tree (depth ≤ 2) over three leaves — two mappable
-# (a, b) and one un-evaluable in the lambda target (u = continent). Render each
+# (a, b) and one un-evaluable (u = subdivision_2). Render each
 # to JS, evaluate it, and assert the core invariant: whenever the generated
 # expression E is TRUE, the ORIGINAL condition is true under BOTH interpretations
 # of the un-evaluable leaf (i.e. the guarded op never fires when it shouldn't —
@@ -1216,7 +1204,7 @@ print("== property test: condition rendering is never fail-open ==")
 _LEAVES = {
     "a": {"field": "uri.path", "op": "eq", "value": "/a"},
     "b": {"field": "host", "op": "eq", "value": "/b"},
-    "u": {"field": "continent", "op": "eq", "value": "EU"},  # un-evaluable in lambda
+    "u": {"field": "subdivision_2", "op": "eq", "value": "x"},  # un-evaluable
 }
 
 def _trees(depth):
@@ -1253,14 +1241,14 @@ def _js_fires(E, va, vb):
     if E == "false":
         return False
     py = (E.replace("request.uri === '/a'", "va")
-           .replace("request.headers.host[0].value === '/b'", "vb")
+           .replace("request.headers.host.value === '/b'", "vb")
            .replace("!", "not ").replace("&&", " and ").replace("||", " or ")
            .replace("=== ", "== "))
     return bool(eval(py, {}, {"va": va, "vb": vb}))
 
 _viol = 0
 for _t in _trees(2):
-    _E = _gen.condition_to_js(_to_cond(_t), "lambda")
+    _E = _gen.condition_to_js(_to_cond(_t), "cff")
     for _va in (False, True):
         for _vb in (False, True):
             if _js_fires(_E, _va, _vb) and not (
@@ -1294,19 +1282,24 @@ check("ZZ _combined_name_len reads header dicts",
 
 print("== S3 (round 15): S3+OAC gets no Host-forwarding ORP; redundant S3 host-override dropped ==")
 _scaf = _load("cdn_scaffold", "cdn-generate-tf-scaffold.py")
-# S3+OAC behavior: NO ORP (forwarding Host breaks SigV4 → 403). Even with geo
-# headers, S3 wins.
+# S3+OAC behavior: never forward the viewer Host (it breaks SigV4 → 403). Geo headers for the
+# function come from a policy that forwards nothing else.
 _s3b = {"viewer_request_ops": [], "origin": {"domain": "b.s3.us-east-1.amazonaws.com", "s3_origin": True}}
 check("S3 behavior gets NO ORP (None)", str(_scaf._orp_reference(_s3b, [], "d")), expect_substr="None")
-check("S3 behavior gets NO ORP even with geo headers",
-      str(_scaf._orp_reference(_s3b, ["CloudFront-Viewer-Country"], "d")), expect_substr="None")
+check("S3 behavior with geo headers gets the S3-only ORP",
+      str(_scaf._orp_reference(_s3b, ["CloudFront-Viewer-Country"], "d")), expect_substr="orp_s3_")
+_orp_tf = _load("cdn_shared", "cdn-generate-shared-policies.py").gen_custom_orp(["CloudFront-Viewer-Country"], s3=True)
+check("S3-only ORP forwards just the listed headers", _orp_tf, expect_substr='header_behavior = "whitelist"',
+      forbid_substr='"all"')
 # server origin still forwards (AllViewer).
 _srv = {"viewer_request_ops": [], "origin": {"domain": "o.example.net", "s3_origin": False}}
 check("server behavior still gets AllViewer ORP",
       str(_scaf._orp_reference(_srv, [], "d")), expect_substr="216adef6")
-# _is_s3_host recognizes REST + website endpoints, rejects non-S3.
+# _is_s3_host recognizes REST endpoints only: a website endpoint has no OAC and speaks http.
 check("_is_s3_host REST endpoint", str(_pre._is_s3_host("bucket.s3.amazonaws.com")), expect_substr="True")
-check("_is_s3_host website endpoint", str(_pre._is_s3_host("bucket.s3-website-us-east-1.amazonaws.com")), expect_substr="True")
+check("_is_s3_host website endpoint", str(_pre._is_s3_host("bucket.s3-website-us-east-1.amazonaws.com")), expect_substr="False")
+check("is_s3_website, both endpoint forms", str([_pre.is_s3_website(f"b.s3-website{x}eu-west-1.amazonaws.com") for x in "-."]),
+      expect_substr="[True, True]")
 check("_is_s3_host rejects non-S3", str(_pre._is_s3_host("origin.example.net")), expect_substr="False")
 
 # Redundant S3 host-override op is dropped at placement; a real cross-origin
@@ -1327,7 +1320,36 @@ def _place_override(origin_type, params):
     return sum(1 for b in ir["cache_behaviors"] for op in b.get("viewer_request_ops", [])
                if op["type"] == "origin_override")
 check("S3 redundant host-override dropped", str(_place_override("s3", {"host_header": "bucket.s3.amazonaws.com"})), expect_substr="0")
+def _s3_override_reasons(params):
+    ir = _pre.process_domain("s.example.com", {
+        "hostname": "s.example.com", "apex_domain": "example.com", "origin_type": "s3",
+        "origin_content": "bucket.s3.amazonaws.com", "sanitized_name": "s_example_com"},
+        {"origin": [{"id": "r", "enabled": True, "expression": "true", "action": "route",
+                     "action_parameters": params}]}, {}, {}, {})
+    return str([n["reason"] for b in ir["cache_behaviors"] for n in b["non_convertible"]])
+check("S3 host-override to the same bucket is nothing to report",
+      _s3_override_reasons({"host_header": "bucket.s3.us-east-1.amazonaws.com"}), expect_substr="[]")
+check("S3 host-override to another bucket is reported",
+      _s3_override_reasons({"host_header": "other.s3.amazonaws.com"}), expect_substr="another S3 bucket")
+check("S3 host-override to a non-S3 name is reported",
+      _s3_override_reasons({"host_header": "vhost.example.com"}), expect_substr="sets the Host header")
 check("S3 override to a DIFFERENT non-S3 origin kept", str(_place_override("s3", {"origin_host": "api.backend.net", "host_header": "api.backend.net"})), expect_substr="1")
+def _s3_origins(expr):
+    ir = _pre.process_domain("s.example.com", {
+        "hostname": "s.example.com", "apex_domain": "example.com", "origin_type": "s3",
+        "origin_content": "bucket.s3.amazonaws.com", "sanitized_name": "s_example_com"},
+        {"origin": [{"id": "r", "enabled": True, "expression": expr, "action": "route",
+                     "action_parameters": {"origin": {"host": "api.backend.net"}, "host_header": "api.backend.net"}}],
+         "cache": [{"id": "c", "enabled": True, "expression": 'ends_with(http.request.uri.path, ".json")',
+                    "action": "set_cache_settings", "action_parameters": {"cache": True}}]}, {}, {}, {})
+    return str(([(b["path_pattern"], b["origin"]["domain"], b["origin"]["s3_origin"]) for b in ir["cache_behaviors"]],
+                [n["reason"] for b in ir["cache_behaviors"] for n in b["non_convertible"]]))
+_two_paths = _s3_origins('starts_with(http.request.uri.path, "/api/") or http.request.uri.path eq "/login"')
+for _want in ("('*', 'bucket.s3.amazonaws.com', True)", "('/api/*', 'api.backend.net', False)",
+              "('/login', 'api.backend.net', False)", "('*.json', 'bucket.s3.amazonaws.com', True)"):
+    check(f"S3 site, two paths to another host: {_want}", _two_paths, expect_substr=_want)
+check("S3 site, POST requests to another host are reported",
+      _s3_origins('http.request.method eq "POST"'), expect_substr="need different paths", forbid_substr="False)")
 check("server origin override kept", str(_place_override("server", {"host_header": "vhost.example.com"})), expect_substr="1")
 
 print("== R16 (round 16): origin_override port/protocol, conditional host-override ORP, no-op drop ==")
@@ -1348,6 +1370,12 @@ check("R16 origin_override has no L@E request.origin.custom",
       _oo_js({"origin_host": "o.net", "origin_port": 8080}), forbid_substr="request.origin.custom")
 check("R16 host-only override emits hostHeader only (inherits rest)",
       _oo_js({"host_header": "v.com"}), expect_substr="hostHeader: 'v.com'", forbid_substr="customOriginConfig")
+# Without hostHeader CloudFront forwards the viewer's Host (tested live), so a rule that sets the
+# Host to the new origin's name must say so.
+check("host_header equal to origin_host is emitted",
+      _oo_js({"origin_host": "o.net", "host_header": "o.net"}), expect_substr="hostHeader: 'o.net'")
+check("origin_host alone keeps the viewer's Host",
+      _oo_js({"origin_host": "o.net"}), expect_substr="domainName: 'o.net'", forbid_substr="hostHeader")
 # #3: ALL host overrides -> AllViewer. updateRequestOrigin({hostHeader}) wins over
 # the ORP-forwarded viewer Host (proven live on a real distribution), so both
 # conditional and unconditional overrides keep AllViewer — the ExceptHost branch
@@ -1405,19 +1433,19 @@ check("bypass JS: not cookies[x] -> === undefined",
       _cjs('not http.request.cookies["wp-settings"]'),
       expect_substr="request.cookies['wp-settings'] === undefined")
 
-# -- codegen: the cache_bypass op = 4-segment cache-buster + mandatory else-delete --
+# -- codegen: cache decision block = delete the client's header, decide, 4-segment cache-buster --
 def _bypass_js(expr):
     c, _ = _parser.parse_expression(expr)
     op = {"type": "cache_bypass", "cf_source_rule": "r", "description": "d",
           "condition": c, "raw_expression": None, "params": {}}
-    return " | ".join(_gen._generate_op_js(op, "cff"))
+    return "\n".join(_gen._cache_decision_lines([op], "cff"))
 _bj = _bypass_js('http.cookie contains "wordpress_logged_in"')
 check("bypass codegen: injects the shared buster header", _bj, expect_substr=f"request.headers['{_BUSTER}']")
 check("bypass codegen: 4 Math.random() segments (208-bit, concat not add/mul)",
       str(_bj.count("Math.random()")), expect_substr="4")
 check("bypass codegen: segments joined by '-' (string concat)", _bj, expect_substr="+'-'+Math.random()")
-check("bypass codegen: mandatory else-delete (anti cache-poisoning)",
-      _bj, expect_substr=f"else {{ delete request.headers['{_BUSTER}']")
+check("bypass codegen: deletes the header from the client first",
+      _bj, expect_substr=f"delete request.headers['{_BUSTER}'];\n  let _cacheable")
 
 # -- placement: conditional -> cache_bypass op; unconditional -> CachingDisabled --
 def _place_bypass(expr):
@@ -1431,12 +1459,13 @@ def _place_bypass(expr):
     _seed_inventory(ir, rule)
     cond, raw = _parser.parse_expression(expr)
     result = _proc.process_cache_rule(rule, {}, "cache")
-    cond2 = _pre._strip_host_condition(cond)
-    _pre._strip_host_in_result(result)
+    cond2 = _pre._strip_host_condition(cond, "shop.example.com")
+    _pre._strip_host_in_result(result, "shop.example.com")
     _pre._place_result(ir, result, dc, "o.net", cond2, expr)
     # Native effects (caching_disabled/TTL/…) are recorded during _place_result and
     # applied by the replay pass — run it, as process_domain does, before reading.
     _pre._replay_native_effects(ir, dc, "o.net")
+    _pre._decide_caching_per_behavior(ir)
     return ir
 _irc = _place_bypass('http.cookie contains "wordpress_logged_in"')
 _ops_c = [o["type"] for b in _irc["cache_behaviors"] for o in b["viewer_request_ops"]]
@@ -1444,10 +1473,10 @@ check("bypass placement: conditional -> cache_bypass op", str(_ops_c), expect_su
 check("bypass placement: conditional does NOT set caching_disabled",
       str(_irc["cache_behaviors"][0]["cache_policy"]["caching_disabled"]), expect_substr="False")
 _iru = _place_bypass('true')
-check("bypass placement: unconditional -> CachingDisabled, no op",
+check("bypass placement: unconditional -> CachingDisabled, no function needed",
       f"cd={_iru['cache_behaviors'][0]['cache_policy']['caching_disabled']} "
-      f"ops={[o['type'] for b in _iru['cache_behaviors'] for o in b['viewer_request_ops']]}",
-      expect_substr="cd=True ops=[]")
+      f"decision={_iru['cache_behaviors'][0]['cache_decision']}",
+      expect_substr="cd=True decision=None")
 
 # -- non-cookie bypass conditions: querystring, named header, named arg (the
 #    "test bypass" use cases — ?test=true, an X-Bypass header — not just cookies) --
@@ -1540,7 +1569,7 @@ def _scope_of(expr):
     _seed_inventory(ir, rule)
     cond, raw = _parser.parse_expression(expr)
     result = _proc.process_cache_rule(rule, {}, "cache")
-    cond2 = _pre._strip_host_condition(cond); _pre._strip_host_in_result(result)
+    cond2 = _pre._strip_host_condition(cond, "shop.example.com"); _pre._strip_host_in_result(result, "shop.example.com")
     _pre._place_result(ir, result, dc, "o.net", cond2, expr)
     for b in ir["cache_behaviors"]:
         for o in b["viewer_request_ops"]:
@@ -1568,7 +1597,7 @@ check("needs_cff: default clean, only ordered /api/* op -> default DROPS (routin
       expect_substr="{'*': False, '/api/*': True}")
 # F3 fix: an op scoped to a multi-path/unconvertible region ('*') MUST attach to
 # EVERY behavior it overlaps — the old default_only dropped it on ordered behaviors.
-_wideop = [{"type": "cache_bypass", "scope_pattern": "*"}]
+_wideop = [{"type": "redirect", "scope_pattern": "*"}]
 check("needs_cff: '*'-scoped op on default -> attaches to default AND ordered (F3, was silent-drop)",
       str(_needs_map([_b("*", _wideop), _b("/files/*", [])])),
       expect_substr="{'*': True, '/files/*': True}")
@@ -1654,7 +1683,7 @@ def _min_tls_run(v):
         "expression": "true", "action": "set_config", "action_parameters": {"min_tls_version": v}}]},
         {}, {}, {})
     mpv = ir["cache_behaviors"][0]["distribution_settings"].get("minimum_protocol_version")
-    return mpv, " ".join(ir["metadata"].get("conversion_warnings", []))
+    return mpv, " ".join(w for w in ir["metadata"]["conversion_warnings"] if "TLS" in w)
 for _v in ["1.0", "1.1", "1.2", "1.3"]:
     _mpv, _w = _min_tls_run(_v)
     check(f"min_tls {_v} -> CloudFront minimum_protocol_version TLSv1.2_2021 (uniform floor)",

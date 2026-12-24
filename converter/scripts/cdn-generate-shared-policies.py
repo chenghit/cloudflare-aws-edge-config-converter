@@ -12,7 +12,7 @@ Exit codes: 0 = OK, 1 = error.
 import json, sys, os, glob
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cdn_expr_parser import custom_orp_hash, orp_header_union
+from cdn_expr_parser import custom_orp_hash, custom_orps, s3_orp_id
 from cdn_rhp_capabilities import SECURITY_CAPABILITIES
 
 
@@ -37,7 +37,7 @@ def _orp_desc(headers):
     return " + ".join(parts) + " headers"
 
 
-def gen_custom_orp(headers):
+def gen_custom_orp(headers, s3=False):
     """Generate ONE shared custom origin request policy for a header set.
 
     Custom ORPs forward native CloudFront-* headers (e.g. CloudFront-Viewer-
@@ -46,15 +46,18 @@ def gen_custom_orp(headers):
     custom-ORP quota. Deduped here by header-set content: distributions sharing
     a header set reference one shared ORP (quota: 1 of 20, and up to 100
     distributions may reference the same ORP)."""
-    h = custom_orp_hash(headers)
+    rid = s3_orp_id(headers) if s3 else f"custom_orp_{custom_orp_hash(headers)}"
+    name = rid.replace("_", "-") if s3 else f"orp-custom-{custom_orp_hash(headers)}"
+    # An S3 origin gets nothing from the viewer: its Host would break the OAC signature.
+    header_behavior, rest = ("whitelist", "none") if s3 else ("allViewerAndWhitelistCloudFront", "all")
     lines = []
     w = lines.append
-    w(f'resource "aws_cloudfront_origin_request_policy" "custom_orp_{h}" {{')
-    w(f'  name    = "cfcdn-orp-custom-{h}"')
+    w(f'resource "aws_cloudfront_origin_request_policy" "{rid}" {{')
+    w(f'  name    = "cfcdn-{name}"')
     w(f'  comment = "Shared custom ORP — forwards {_orp_desc(headers)} to origin"')
     w('')
     w('  headers_config {')
-    w('    header_behavior = "allViewerAndWhitelistCloudFront"')
+    w(f'    header_behavior = "{header_behavior}"')
     w('    headers {')
     w(f'      items = {hcl_list(headers)}')
     w('    }')
@@ -64,30 +67,23 @@ def gen_custom_orp(headers):
     # default. Match that: forward all cookies + query strings (independent of
     # the cache KEY, which the cache policy controls).
     w('  cookies_config {')
-    w('    cookie_behavior = "all"')
+    w(f'    cookie_behavior = "{rest}"')
     w('  }')
     w('')
     w('  query_strings_config {')
-    w('    query_string_behavior = "all"')
+    w(f'    query_string_behavior = "{rest}"')
     w('  }')
     w('}')
     return "\n".join(lines)
 
 
-def collect_custom_orp_headersets(output_dir):
-    """Scan all final IRs for distinct custom-ORP header sets. Returns a dict
-    {hash8: sorted_headers_list}, one entry per unique non-empty header set. Uses
-    the shared orp_header_union / custom_orp_hash so the resource name generated
-    here matches the data-source name cdn-generate-tf-scaffold emits."""
-    final_dir = os.path.join(output_dir, "ir", "final")
-    sets = {}
-    for jf in glob.glob(os.path.join(final_dir, "*.json")):
-        with open(jf) as f:
-            ir = json.load(f)
-        headers = orp_header_union(ir)
-        if headers:
-            sets[custom_orp_hash(headers)] = headers
-    return sets
+def collect_custom_orps(output_dir):
+    """The custom ORPs of all final IRs, see cdn_expr_parser.custom_orps."""
+    irs = []
+    for path in sorted(glob.glob(os.path.join(output_dir, "ir", "final", "*.json"))):
+        with open(path) as f:
+            irs.append(json.load(f))
+    return sorted(custom_orps(irs))
 
 
 # ── Cache policy ─────────────────────────────────────────────────────────────
@@ -121,7 +117,7 @@ def gen_cache_policy(pid, config):
     w(f'resource "aws_cloudfront_cache_policy" "{hcl_id(pid)}" {{')
     w(f'  name        = "cfcdn-cache-policy-{pid}"')
     w(f'  min_ttl     = {ttl.get("min", 0)}')
-    w(f'  default_ttl = {ttl.get("default", 86400)}')
+    w(f'  default_ttl = {ttl.get("default", 7200)}')
     w(f'  max_ttl     = {ttl.get("max", 31536000)}')
     w('')
     w('  parameters_in_cache_key_and_forwarded_to_origin {')
@@ -150,7 +146,7 @@ def gen_cache_policy(pid, config):
     w(f'    }}')
 
     # Query strings
-    qs = ck.get("query_strings", "none")
+    qs = ck.get("query_strings", "all")
     qs_list = ck.get("query_strings_list", [])
     qs_exclude = ck.get("query_strings_exclude", [])
     if qs == "whitelist" and qs_list:
@@ -398,9 +394,9 @@ def main():
     policies = manifest.get("policies", {})
     # Shared custom ORPs (native CloudFront-* header forwarding), deduped by
     # header-set content — separate from the manifest's forward-config ORPs.
-    custom_orps = collect_custom_orp_headersets(output_dir)
+    orps = collect_custom_orps(output_dir)
 
-    if not policies and not custom_orps:
+    if not policies and not orps:
         with open(out_path, "w") as f:
             f.write("# No shared policies — all domains use AWS managed policies.\n")
         print("OK: no policies to generate")
@@ -436,8 +432,8 @@ def main():
                 skipped_pids.add(pid)
 
     # Shared custom ORPs (one per distinct header set)
-    for h in sorted(custom_orps):
-        sections.append(gen_custom_orp(custom_orps[h]))
+    for headers, s3 in orps:
+        sections.append(gen_custom_orp(headers, s3))
 
     sections.append(gen_outputs(policies, skipped_pids))
 
@@ -447,7 +443,7 @@ def main():
     total = sum(counts.values())
     print(f"OK: {out_path} → {total} resources "
           f"({counts['cache_policy']} cache, {counts['origin_request_policy']} ORP, "
-          f"{counts['response_headers_policy']} RHP) + {len(custom_orps)} shared custom ORP")
+          f"{counts['response_headers_policy']} RHP) + {len(orps)} shared custom ORP")
 
 
 if __name__ == "__main__":

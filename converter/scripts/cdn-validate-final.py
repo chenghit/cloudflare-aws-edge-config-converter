@@ -76,7 +76,7 @@ def validate_domain(ir, manifest_policies):
     # Check 6: dedup_manifest.json structure valid (checked at top level)
 
     # Check 7: all policy_id references resolvable
-    ref_keys = ["cache_policy_id", "origin_request_policy_id", "response_headers_policy_id"]
+    ref_keys = ["cache_policy_id", "cache_policy_switched_off_id", "origin_request_policy_id", "response_headers_policy_id"]
     for i, b in enumerate(behaviors):
         for key in ref_keys:
             pid = b.get(key)

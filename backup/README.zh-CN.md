@@ -118,15 +118,15 @@ Windows 无法原生运行 bash，请使用 WSL（适用于 Linux 的 Windows �
 | 规则 | 速率限制、缓存、配置、重定向、源、压缩、URL 重写、请求/响应头转换、自定义错误、Cloud Connector |
 | DNS | 所有记录（分页）、DNSSEC |
 | 基础设施 | 负载均衡器、IP 访问规则（分页）、Page Shield、自定义页面、SaaS 回退源 |
-| CDN/性能 | 智能分层缓存、缓存预留、Argo 智能路由、分层缓存、URL 规范化、托管转换 |
-| TLS/安全 | TLS 1.3、最低 TLS 版本、加密套件、HTTP/3、HTTP/2、IPv6、0-RTT、WebSockets、Early Hints、安全级别、Challenge TTL、浏览器检查、机会性加密、TLS 客户端认证 |
+| CDN/性能 | 智能分层缓存、缓存预留、Argo 智能路由、分层缓存、缓存级别、URL 规范化、托管转换 |
+| TLS/安全 | SSL 模式、TLS 1.3、最低 TLS 版本、加密套件、HTTP/3、HTTP/2、IPv6、0-RTT、WebSockets、Early Hints、安全级别、Challenge TTL、浏览器检查、机会性加密、TLS 客户端认证 |
 | 其他设置 | 图片缩放、WebP、开发模式、Always Online、防盗链、服务端排除 |
 | Snippets | Snippet 列表、路由规则及 JavaScript 源码 |
 
 ### 账户（Account）级数据
 
 - IP 列表及所有列表项
-- 批量重定向规则
+- 批量重定向规则（包括启用了哪些列表）
 - 负载均衡器源池（Pools）
 - Workers KV 命名空间（所有键和值，分页）
 

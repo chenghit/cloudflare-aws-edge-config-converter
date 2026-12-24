@@ -27,7 +27,7 @@ from cdn_expr_parser import (parse_expression_full,
                              dynamic_expression_result_type, validate_lowered_value,
                              validate_viewer_op,
                              CF_FIELD_MAP, iter_condition_children,
-                             CACHE_BYPASS_HEADER,
+                             CACHE_BYPASS_HEADER, DEFAULT_CACHED_EXTENSIONS,
                              SLOT_REQUEST_HEADER_VALUE, SLOT_RESPONSE_HEADER_VALUE,
                              SLOT_REWRITE_PATH, SLOT_REWRITE_QUERY, SLOT_REDIRECT_TARGET)
 from cdn_common import QUOTA_RAISE, load_summary_or_fatal, emit_result
@@ -89,9 +89,9 @@ ALWAYS_AVAILABLE = {
 # CFF field → JS accessor mapping (viewer-request)
 CFF_ACCESSORS = {
     "uri.path": "request.uri",
-    "uri": "request.uri",
+    "uri": "_uri()",             # path and query
     "uri.query": "_qs(request.querystring)",
-    "uri.path.extension": "request.uri.split('.').pop()",
+    "uri.path.extension": "_ext(request.uri)",
     "host": "request.headers.host.value",
     "method": "request.method",
     # http.cookie = the entire Cookie request header as a string (Cloudflare:
@@ -100,8 +100,9 @@ CFF_ACCESSORS = {
     # is undefined. So http.cookie is rebuilt from the map via the _cookieStr
     # helper (see _cookie_str_accessor); handled as a special case in
     # _condition_to_js, not via this direct-accessor table.
-    "user_agent": ("request.headers['user-agent']", "request.headers['user-agent'].value"),
-    "referer": ("request.headers.referer", "request.headers.referer.value"),
+    # Cloudflare's value is an empty string when the visitor doesn't send the header.
+    "user_agent": "(request.headers['user-agent'] ? request.headers['user-agent'].value : '')",
+    "referer": "(request.headers.referer ? request.headers.referer.value : '')",
     "http_version": ("request.headers['cloudfront-viewer-http-version']", "request.headers['cloudfront-viewer-http-version'].value"),
     "ip.src": "event.viewer.ip",
     "country": ("request.headers['cloudfront-viewer-country']", "request.headers['cloudfront-viewer-country'].value"),
@@ -119,22 +120,10 @@ CFF_ACCESSORS = {
     "asnum": ("request.headers['cloudfront-viewer-asn']", "request.headers['cloudfront-viewer-asn'].value"),
 }
 
-# Lambda@Edge accessor overrides
-LAMBDA_ACCESSORS = {
-    "ip.src": "request.clientIp",
-    # uri.query: Lambda@Edge request.querystring is already a raw string,
-    # unlike CFF where it's a parsed object requiring _qs() reconstruction.
-    "uri.query": "request.querystring",
-    "host": "request.headers.host[0].value",
-    "user_agent": ("request.headers['user-agent']", "request.headers['user-agent'][0].value"),
-    "country": ("request.headers['cloudfront-viewer-country']", "request.headers['cloudfront-viewer-country'][0].value"),
-}
-
 # viewer-response accessor overrides
 RESPONSE_ACCESSORS = {
     "response_code": "response.statusCode",
     "uri.path": "event.request.uri",
-    "uri": "event.request.uri",
     "host": "event.request.headers.host.value",
     "method": "event.request.method",
     "ip.src": "event.viewer.ip",
@@ -206,8 +195,8 @@ def wildcard_to_js(accessor, pattern, strict=False):
 
 
 def _cf_regex_to_js(pattern):
-    """Escape / in Cloudflare regex for JS regex literal."""
-    return pattern.replace("/", "\\/")
+    """The body of a JS regex literal for a Cloudflare regex: escape each / that isn't yet."""
+    return re.sub(r"\\.|/", lambda m: "\\/" if m[0] == "/" else m[0], pattern).replace("\n", "\\n")
 
 
 # ── Condition → JS ───────────────────────────────────────────────────────────
@@ -229,12 +218,6 @@ def _field_is_mappable(field, target="cff"):
     be reported as non-convertible rather than emitted as bare JS identifiers.
     """
     if field in _PREAMBLE_FIELDS:
-        # continent / is_eu depend on a KVS preamble that is only generated for
-        # the viewer-request and viewer-response handlers. The Lambda@Edge
-        # origin-request handler has no such preamble (and no cf.kvs()), so they
-        # are NOT mappable there.
-        return target != "lambda"
-    if target == "lambda" and field in LAMBDA_ACCESSORS:
         return True
     if target == "response" and field in RESPONSE_ACCESSORS:
         return True
@@ -247,10 +230,6 @@ def _get_accessor(field, target="cff"):
     # the raw field name) — same in every target.
     if field in _PREAMBLE_ACCESSORS:
         return _PREAMBLE_ACCESSORS[field]
-    if target == "lambda":
-        acc = LAMBDA_ACCESSORS.get(field)
-        if acc:
-            return acc if isinstance(acc, tuple) else acc
     if target == "response":
         acc = RESPONSE_ACCESSORS.get(field)
         if acc:
@@ -327,8 +306,7 @@ def _condition_to_js(cond, target="cff", indent=2):
         # CONTAGIOUS — any logic node containing it fails the whole condition
         # closed. (OR branches that are merely unmappable are already pruned
         # upstream by the processor's _prune_unmappable; here _NEVER is a
-        # defense-in-depth backstop for what slipped through, e.g. continent in
-        # a Lambda@Edge target.)
+        # defense-in-depth backstop for what slipped through.)
         #   None = "always true" is the identity for AND / absorbing for OR.
         if logic in ("and", "or"):
             parts = [_condition_to_js(p, target, indent) for p in cond.get("parts", [])]
@@ -380,13 +358,18 @@ def _condition_to_js(cond, target="cff", indent=2):
         negated = True
         base_op = op[4:]
 
+    # A field that is missing (a header the visitor didn't send) is "not equal" to every value.
+    # `not eq` handles that below: missing or different.
+    if base_op == "ne" and _needs_check(field) and not cond.get("size_check"):
+        base_op, negated = "eq", not negated
+
     # Special: full_uri wildcard with host/path split
     if field == "full_uri" and base_op in ("wildcard", "strict_wildcard") and "host_pattern" in cond:
         host_js = wildcard_to_js(
             _val_accessor("host", target), cond["host_pattern"], base_op == "strict_wildcard"
         )
         path_js = wildcard_to_js(
-            _val_accessor("uri.path", target), cond["path_pattern"], base_op == "strict_wildcard"
+            _val_accessor("uri", target), cond["path_pattern"], base_op == "strict_wildcard"
         )
         expr = f"({host_js} && {path_js})" if host_js != "true" and path_js != "true" else (host_js if path_js == "true" else path_js)
         return f"!({expr})" if negated else expr
@@ -410,9 +393,6 @@ def _condition_to_js(cond, target="cff", indent=2):
     # and arg names are used as-is. Handled before the generic accessor path.
     if field in _INDEXED_NAMED_FIELDS:
         base = _indexed_named_base(field, target)
-        if base is None:
-            print(f"  WARN: {field} unsupported in this target, emitting false", file=sys.stderr)
-            return _NEVER
         raw_name = cond.get(_INDEXED_NAMED_FIELDS[field], "")
         name = raw_name.lower() if field == "header_named" else raw_name
         entry = f"{base}[{js_string(name)}]"
@@ -467,9 +447,6 @@ def _condition_to_js(cond, target="cff", indent=2):
     # per-cookie check). Only in CFF (the map + helper live there).
     if field == "cookie":
         acc = _cookie_str_accessor(target)
-        if acc is None:
-            print(f"  WARN: http.cookie unsupported in this target, emitting false", file=sys.stderr)
-            return _NEVER
         acc = _apply_leaf_modifiers(acc, cond)
         js_cond = _op_to_js(acc, base_op, value, field)
         if js_cond is _NEVER:
@@ -483,14 +460,6 @@ def _condition_to_js(cond, target="cff", indent=2):
     # identifier. Fail closed — never matches, regardless of negation.
     if not _field_is_mappable(field, target):
         print(f"  WARN: unmappable condition field, emitting false: {field}", file=sys.stderr)
-        return _NEVER
-
-    # in_kvs / not_in_kvs read kvsHandle, which only the CFF handlers have.
-    # The Lambda@Edge origin-request handler has no cf.kvs() (not an L@E API),
-    # so fail closed there rather than emit an undefined-kvsHandle ReferenceError.
-    # (Mirror of the continent/is_eu lambda guard in _field_is_mappable.)
-    if target == "lambda" and base_op == "in_kvs":
-        print(f"  WARN: in_kvs condition unsupported in Lambda@Edge, emitting false: {field}", file=sys.stderr)
         return _NEVER
 
     acc = _get_accessor(field, target)
@@ -529,13 +498,7 @@ _INDEXED_NAMED_FIELDS = {
 
 
 def _indexed_named_base(field, target="cff"):
-    """The JS Map accessor a named cookie/header/arg indexes into, or None if the
-    target can't source it. CFF and viewer-response expose parsed maps
-    (request.cookies / request.headers / request.querystring); Lambda@Edge
-    origin-request does not (raw headers only), so return None → caller fails
-    closed. Cache-bypass runs in the viewer-request CFF, the path that matters."""
-    if target == "lambda":
-        return None
+    """The parsed map (JS) that a named cookie, header or query argument is read from."""
     prefix = "event.request" if target == "response" else "request"
     suffix = {"cookie_named": "cookies", "header_named": "headers",
               "arg_named": "querystring"}[field]
@@ -544,12 +507,9 @@ def _indexed_named_base(field, target="cff"):
 
 def _cookie_str_accessor(target="cff"):
     """JS accessor that rebuilds the whole Cookie header string (http.cookie)
-    from the parsed cookie map, via the _cookieStr helper. None for Lambda@Edge
-    (no parsed-cookie map). CFF only — cookie-bypass runs in the viewer-request
-    CFF. The helper (see _cookie_str_helper_lines) joins name=value pairs with
+    from the parsed cookie map, via the _cookieStr helper.
+    The helper (see _cookie_str_helper_lines) joins name=value pairs with
     '; ', matching Cloudflare's Cookie string."""
-    if target == "lambda":
-        return None
     base = "event.request.cookies" if target == "response" else "request.cookies"
     return f"_cookieStr({base})"
 
@@ -572,18 +532,8 @@ def _full_uri_accessor(target="cff"):
     parenthesized so a following `.includes(...)` / `.startsWith(...)` /
     `=== ...` binds to the whole concatenation, not just the last operand.
 
-    Query string: included for cff (via the always-injected `_qs` helper) and
-    lambda (raw string). Viewer-response has neither `_qs` nor `request` in
-    scope, so full_uri is reconstructed there without the query string.
     """
-    host = _val_accessor("host", target)
-    path = _val_accessor("uri.path", target)
-    if target == "lambda":
-        return f"('https://' + {host} + {path} + (request.querystring ? '?' + request.querystring : ''))"
-    if target == "response":
-        return f"('https://' + {host} + {path})"
-    return (f"('https://' + {host} + {path} + "
-            f"(_qs(request.querystring) ? '?' + _qs(request.querystring) : ''))")
+    return f"('https://' + {_val_accessor('host', target)} + {_val_accessor('uri', target)})"
 
 
 def _op_to_js(accessor, op, value, field=""):
@@ -891,8 +841,12 @@ def _protocol_for_port(port):
     return "http" if port in (80, 8080) else "https"
 
 
-def _generate_op_js(op, target="cff", indent="  "):
-    """Generate JS code for a single viewer_request op."""
+def _generate_op_js(op, target="cff", indent="  ", collect=False):
+    """Generate JS code for a single viewer_request op.
+
+    `collect`: Cloudflare evaluates all rules of one phase against the values from before that
+    phase. When a phase has several rules, the ops therefore only collect their results (_nu/_nq,
+    _h, _o), and _apply_collected_lines writes them to the request after the last one."""
     lines = []
     op_type = op.get("type", "")
     params = op.get("params", {})
@@ -919,20 +873,16 @@ def _generate_op_js(op, target="cff", indent="  "):
         # Render ONLY the stored LoweredValue target (round-26); FATAL if raw-only.
         target_url = render_lowered(params.get("target"), "redirect target", SLOT_REDIRECT_TARGET, target)
         status = params.get("status_code", 301)
-        # preserve_query_string: append the incoming raw query to the target,
-        # picking the delimiter (? vs &) based on whether the target already has
-        # a query. Cloudflare's flag carries the original request query through.
+        # preserve_query_string: the query of the request REPLACES the one of the target.
         if params.get("preserve_query_string"):
-            raw_qs = "request.querystring" if target == "lambda" else "_qs(request.querystring)"
-            loc_var = "__loc"
-            # `let` (block-scoped), not `var` (function-scoped): several redirect
-            # ops can land in one handler, and repeated `var __loc`/`var __q`
-            # trips the CloudFront console linter ("already defined"). Each op's
-            # `let` lives inside its own `if (...) { }` block, so no clash.
-            body = (f"let {loc_var} = {target_url}; "
-                    f"let __q = {raw_qs}; "
-                    f"if (__q) {{ {loc_var} += ({loc_var}.indexOf('?') === -1 ? '?' : '&') + __q; }} "
-                    f"return {{statusCode: {status}, headers: {{location: {{value: {loc_var}}}}}}};")
+            # `let` lives inside this op's own `{ }`, so several redirects don't clash.
+            # A fragment stays at the end.
+            fixed = params["target"]["kind"] == "literal" and "#" not in params["target"]["value"]
+            start = (f"let _loc = {target_url}.split('?')[0]; " if fixed else
+                     f"let _t = {target_url}.split('#'), _loc = _t[0].split('?')[0]; ")
+            end = "" if fixed else "if (_t[1]) { _loc += '#' + _t[1]; } "
+            body = (f"{start}let _q = _qs(request.querystring); if (_q) {{ _loc += '?' + _q; }} {end}"
+                    f"return {{statusCode: {status}, headers: {{location: {{value: _loc}}}}}};")
         else:
             body = f"return {{statusCode: {status}, headers: {{location: {{value: {target_url}}}}}}};"
         if cond_js:
@@ -948,12 +898,12 @@ def _generate_op_js(op, target="cff", indent="  "):
         # Lambda@Edge); otherwise assign the rendered value. No raw-string re-parse, no separate
         # param — the generator branches on the value it was handed.
         if "path_lowered" in params:
-            stmts.append(f"request.uri = {render_lowered(params['path_lowered'], 'rewrite path', SLOT_REWRITE_PATH, target)};")
+            stmts.append(f"{'_nu' if collect else 'request.uri'} = {render_lowered(params['path_lowered'], 'rewrite path', SLOT_REWRITE_PATH, target)};")
         query_lowered = params.get("query_lowered")
         if isinstance(query_lowered, dict) and query_lowered.get("empty_behavior") == "clear_query":
-            stmts.append("request.querystring = {};")
+            stmts.append("_nq = '';" if collect else "request.querystring = {};")
         elif "query_lowered" in params:
-            stmts.append(f"request.querystring = "
+            stmts.append(f"{'_nq' if collect else 'request.querystring'} = "
                          f"{render_lowered(query_lowered, 'rewrite query', SLOT_REWRITE_QUERY, target)};")
         body = " ".join(stmts)
         if not body:
@@ -983,16 +933,19 @@ def _generate_op_js(op, target="cff", indent="  "):
             # customOriginConfig requires port + protocol + sslProtocols together
             # (AWS docs). Cloudflare's rule has no scheme, so infer protocol from
             # the port rather than hardcoding https.
-            proto = _protocol_for_port(port)
+            proto = params.get("origin_protocol") or _protocol_for_port(port)
             uro_parts.append(
                 f"customOriginConfig: {{port: {port}, protocol: '{proto}', sslProtocols: ['TLSv1.2']}}")
         if sni:
             uro_parts.append(f"sni: {js_string(sni)}")
-        if host_header and host_header != origin_host:
+        if host_header:
+            # Needed even if it equals origin_host: the origin request policy forwards the visitor's Host,
+            # and without `hostHeader` that one is used (tested on CloudFront).
             uro_parts.append(f"hostHeader: {js_string(host_header)}")
         if not uro_parts:
             return lines  # no-op override — nothing to emit
-        body = f"cf.updateRequestOrigin({{{', '.join(uro_parts)}}});"
+        body = (" ".join(f"_o.{part.replace(': ', ' = ', 1)};" for part in uro_parts) if collect
+                else f"cf.updateRequestOrigin({{{', '.join(uro_parts)}}});")
         if cond_js:
             lines.append(f"{indent}if ({cond_js}) {{ {body} }}")
         else:
@@ -1018,12 +971,15 @@ def _generate_op_js(op, target="cff", indent="  "):
             # DELETEs the header, else set it. (A static value:"" does NOT come here — it's a
             # LiteralValue with no delete_header, so it sets an empty header.) The type gate
             # proved a string result, so {value: _hv} directly — no String() masking.
-            body = (f"{{ var _hv = {val_js}; "
-                    f"if (_hv === undefined || _hv === '') {{ delete {header_obj}[{key}]; }} "
-                    f"else {{ {header_obj}[{key}] = {{value: _hv}}; }} }}")
+            if collect:
+                body = f"{{ let _hv = {val_js}; _h[{key}] = _hv ? {{value: _hv}} : null; }}"
+            else:
+                body = (f"{{ let _hv = {val_js}; "
+                        f"if (_hv === undefined || _hv === '') {{ delete {header_obj}[{key}]; }} "
+                        f"else {{ {header_obj}[{key}] = {{value: _hv}}; }} }}")
         else:
             # STATIC value → set verbatim, incl. an explicit "" (empty header, NOT a delete).
-            body = f"{header_obj}[{key}] = {{value: {val_js}}};"
+            body = f"{'_h' if collect else header_obj}[{key}] = {{value: {val_js}}};"
         if cond_js:
             lines.append(f"{indent}if ({cond_js}) {{ {body} }}")
         else:
@@ -1037,42 +993,17 @@ def _generate_op_js(op, target="cff", indent="  "):
     elif op_type in ("remove_request_header", "remove_response_header", "remove_header"):
         name = params.get("name", "").lower()
         header_obj = "response.headers" if "response" in op_type else "request.headers"
-        body = f"delete {header_obj}[{js_string(name)}];"
+        key = js_string(name)
+        body = f"_h[{key}] = null;" if collect else f"delete {header_obj}[{key}];"
         if cond_js:
             lines.append(f"{indent}if ({cond_js}) {{ {body} }}")
         else:
             lines.append(f"{indent}{body}")
 
-    elif op_type == "cache_bypass":
-        # Cloudflare "Bypass cache" for matching requests. CloudFront can't skip
-        # the cache at request time, so force a guaranteed MISS: inject a header
-        # with a per-request-unique value that is part of the cache key (the
-        # cache policy whitelists CACHE_BYPASS_HEADER). Every matching request
-        # then gets a unique key → always a miss → always fetched from origin.
-        #
-        # The value is FOUR Math.random() segments joined by '-'. Math.random()
-        # in CloudFront Functions is a per-invocation CSPRNG (arc4random); string
-        # CONCATENATION preserves each segment's ~52 bits (≈208 bits total), so
-        # cross-request collisions are impossible — a collision would let one
-        # user's personalized page be served from cache to another (silent data
-        # leak). Do NOT add/multiply the randoms: that collapses them back into a
-        # single float (≤52 bits) and skews the distribution.
-        #
-        # The else-branch DELETE is mandatory: without it a client could send the
-        # header itself on a NON-matching (e.g. anonymous) request and split /
-        # poison the shared cache. Stripping it for non-matching requests keeps
-        # them on one clean cache entry. (Both verified live on CloudFront.)
-        hdr = js_string(CACHE_BYPASS_HEADER)
-        buster = ("''+Math.random()+'-'+Math.random()+'-'"
-                  "+Math.random()+'-'+Math.random()")
-        set_stmt = f"request.headers[{hdr}] = {{value: {buster}}};"
-        del_stmt = f"delete request.headers[{hdr}];"
-        if cond_js:
-            lines.append(f"{indent}if ({cond_js}) {{ {set_stmt} }} else {{ {del_stmt} }}")
-        else:
-            # No condition → unconditional bypass is handled as a CachingDisabled
-            # policy upstream, never as this op. Emit the set defensively.
-            lines.append(f"{indent}{set_stmt}")
+    elif op_type in ("cache_bypass", "cache_eligible"):
+        # One part of the cache decision block, see _cache_decision_lines.
+        body = f"_cacheable = {'true' if op_type == 'cache_eligible' else 'false'};"
+        lines.append(f"{indent}if ({cond_js}) {{ {body} }}" if cond_js else f"{indent}{body}")
 
     else:
         # UNREACHABLE (round-27 review-2): the validate_viewer_op gate at this function's entry
@@ -1113,10 +1044,49 @@ def _ops_need_kvs(ops):
     )
 
 
-def _needs_qs_helper(all_ops):
-    """_qs is always injected in CFF — 180 bytes, negligible vs 10KB limit.
-    Avoids detection gaps (bulk redirect, conditions, dynamic expressions)."""
-    return True
+def _section_lines(ops, target, names):
+    """The ops of one phase. `names` declares what they collect when their results may only be
+    written after the last rule of the phase (see _generate_op_js)."""
+    collect = len(ops) > 1 or any(
+        {"path_lowered", "query_lowered"} <= set(op.get("params", {})) for op in ops)
+    lines = [f"  let {names};"] if collect else []
+    for op in ops:
+        lines.extend(_generate_op_js(op, target, collect=collect))
+    if collect:
+        lines.extend(_APPLY_COLLECTED[names])
+    return lines
+
+
+_REWRITES, _ORIGINS, _HEADERS = "_nu, _nq", "_o = {}", "_h = {}"
+_APPLY_COLLECTED = {
+    _REWRITES: ["  if (_nu !== undefined) { request.uri = _nu; }",
+                "  if (_nq !== undefined) { request.querystring = _nq === '' ? {} : _nq; }"],
+    _ORIGINS: ["  if (Object.keys(_o).length) { cf.updateRequestOrigin(_o); }"],
+    _HEADERS: ["  for (const k in _h) {",
+               "    if (_h[k] === null) { delete headers[k]; } else { headers[k] = _h[k]; }",
+               "  }"],
+}
+
+
+def _cache_decision_lines(cache_ops, target):
+    """Cloudflare's cache eligibility: the default extension list, then every Cache Rule that sets
+    `cache`, last match wins. A request that must not be cached gets a header with a random value.
+    The cache policy has that header in the cache key, so the request always goes to the origin.
+
+    The value is four Math.random() segments joined by '-' (about 208 random bits). Don't add the
+    numbers up: that would leave 52 bits, and a collision serves one user's page to another.
+    The header is deleted first, so that a client can't send it to split the cache."""
+    hdr = js_string(CACHE_BYPASS_HEADER)
+    rand = "+'-'+".join(["Math.random()"] * 4)
+    lines = [
+        f"  delete request.headers[{hdr}];",
+        f"  let _cacheable = !request.headers.authorization && (request.uri === '/robots.txt' || "
+        f"{js_string(' ' + ' '.join(DEFAULT_CACHED_EXTENSIONS) + ' ')}.includes(' ' + _ext(request.uri) + ' '));",
+    ]
+    for op in cache_ops:
+        lines.extend(_generate_op_js(op, target))
+    lines.append(f"  if (!_cacheable) {{ request.headers[{hdr}] = {{value: {rand}}}; }}")
+    return lines
 
 
 def _qs_helper_lines(indent="  "):
@@ -1129,6 +1099,7 @@ def _qs_helper_lines(indent="  "):
     # A plain nested loop has no closure and no warning.
     return [
         f"{indent}function _qs(q) {{",
+        f"{indent}  if (typeof q === 'string') {{ return q; }}",   # set by a rewrite
         f"{indent}  var p = [];",
         f"{indent}  for (var k in q) {{",
         f"{indent}    if (q[k].multiValue) {{",
@@ -1140,6 +1111,52 @@ def _qs_helper_lines(indent="  "):
         f"{indent}  return p.join('&');",
         f"{indent}}}",
     ]
+
+
+_EXT_HELPER = [
+    # http.request.uri.path.extension: lower case, without the dot, '' when there is none
+    "  function _ext(p) {",
+    "    const f = p.slice(p.lastIndexOf('/') + 1);",
+    "    const i = f.lastIndexOf('.');",
+    "    return i < 0 ? '' : f.slice(i + 1).toLowerCase();",
+    "  }",
+]
+
+
+_URI_HELPER = [
+    # http.request.uri: path and query
+    "  function _uri() {",
+    "    const q = _qs(request.querystring);",
+    "    return q ? request.uri + '?' + q : request.uri;",
+    "  }",
+]
+
+
+def _add_helpers(lines):
+    """Insert the helpers that the body calls, after the line that declares `request`."""
+    body = "\n".join(lines)
+    helpers = _URI_HELPER if "_uri()" in body else []
+    if helpers or "_qs(" in body:
+        helpers = _qs_helper_lines() + helpers
+    if "_ext(" in body:
+        helpers = helpers + _EXT_HELPER
+    at = lines.index("  const request = event.request;") + 1
+    return lines[:at] + helpers + lines[at:]
+
+
+# A rewrite writes the query as a string. Rules on http.request.uri.args["x"] in later phases
+# need the parsed form.
+_PARSE_QUERY = [
+    "  if (typeof request.querystring === 'string') {",
+    "    const parsed = {};",
+    "    request.querystring.split('&').forEach(part => {",
+    "      const i = part.indexOf('=');",
+    "      const k = i < 0 ? part : part.slice(0, i), v = {value: i < 0 ? '' : part.slice(i + 1)};",
+    "      if (!parsed[k]) { parsed[k] = v; } else { (parsed[k].multiValue = parsed[k].multiValue || [{value: parsed[k].value}]).push(v); }",
+    "    });",
+    "    request.querystring = parsed;",
+    "  }",
+]
 
 
 def _needs_cookie_str_helper(all_ops):
@@ -1169,11 +1186,6 @@ def _cookie_str_helper_lines(indent="  "):
         f"{indent}  return p.join('; ');",
         f"{indent}}}",
     ]
-
-
-def _cond_uses_query(ops):
-    """True if any op condition references uri.query (renders _qs(...))."""
-    return any(_cond_has_field(op.get("condition"), ("uri.query",)) for op in ops)
 
 
 def _needs_crypto(ops):
@@ -1280,10 +1292,11 @@ def _generate_bulk_redirect_block(indent="  "):
         f"{indent}if (kv !== null) {{",
         f"{indent}  const pts = kv.split('|');",
         f"{indent}  const sc = parseInt(pts[0], 10);",
-        f"{indent}  let tgt = pts[2];",
-        f"{indent}  if (pts[1] === '1') {{",
+        f"{indent}  let tgt = pts.slice(2).join('|');",
+        f"{indent}  if (pts[1] === '1') {{",   # keep the query: it replaces the target's
         f"{indent}    const qs = _qs(request.querystring);",
-        f"{indent}    if (qs) {{ tgt = tgt + (tgt.includes('?') ? '&' : '?') + qs; }}",
+        f"{indent}    const t = tgt.split('#');",
+        f"{indent}    tgt = t[0].split('?')[0] + (qs ? '?' + qs : '') + (t[1] ? '#' + t[1] : '');",
         f"{indent}  }}",
         f"{indent}  return {{statusCode: sc, headers: {{location: {{value: tgt}}}}}};",
         f"{indent}}}",
@@ -1320,6 +1333,9 @@ def generate_viewer_request_js(ir, target="cff"):
     # emission follows Cloudflare precedence: first-match redirects fire in source
     # order (the first matching one wins), last-in-source header transforms win.
     request_ops = _ops_in_source_order(ir, "viewer_request_ops")
+    decide_cache = any(b.get("cache_decision") for b in ir.get("cache_behaviors", []))
+    if not decide_cache:
+        request_ops = [o for o in request_ops if o["type"] not in ("cache_bypass", "cache_eligible")]
     # Compute KVS need from THIS handler's ops (not the domain-wide flag) so a
     # response-only KVS need doesn't emit an unused cf.kvs() here (finding #5).
     needs_kvs_flag = _ops_need_kvs(request_ops)
@@ -1343,14 +1359,8 @@ def generate_viewer_request_js(ir, target="cff"):
     # Collect all viewer_request_ops across behaviors (already gathered above)
     all_ops = request_ops
 
-    # Inject _qs helper when query string reconstruction is needed (CFF only).
-    # CFF request.querystring is a parsed object; _qs rebuilds the raw string.
-    # Lambda@Edge request.querystring is already a raw string — no helper needed.
-    if target == "cff" and _needs_qs_helper(all_ops):
-        lines.extend(_qs_helper_lines())
-
     # _cookieStr helper — rebuilds http.cookie (whole Cookie string) from the
-    # parsed request.cookies map. CFF only (Lambda@Edge has the raw header).
+    # parsed request.cookies map.
     if target == "cff" and _needs_cookie_str_helper(all_ops):
         lines.extend(_cookie_str_helper_lines())
 
@@ -1364,30 +1374,29 @@ def generate_viewer_request_js(ir, target="cff"):
     origins = [o for o in all_ops if o.get("type") == "origin_override"]
     bulk = [o for o in all_ops if o.get("type") == "bulk_redirect"]
     headers = [o for o in all_ops if o.get("type", "").endswith("_header") or "header" in o.get("type", "")]
-    bypasses = [o for o in all_ops if o.get("type") == "cache_bypass"]
+    cache = [o for o in all_ops if o.get("type") in ("cache_bypass", "cache_eligible")]
 
-    for section_ops in [redirects, rewrites, origins]:
-        for op in section_ops:
-            lines.extend(_generate_op_js(op, target))
-
+    # Sections follow Cloudflare's phase order.
+    for op in redirects:
+        lines.extend(_generate_op_js(op, target))
+    if rewrites:
+        lines.extend(_section_lines(rewrites, target, _REWRITES))
+        if any("query_lowered" in o.get("params", {}) for o in rewrites) and any(
+                _cond_has_field(o.get("condition"), ("arg_named",)) for o in origins + headers + cache):
+            lines.extend(_PARSE_QUERY)
+    if origins:
+        lines.extend(_section_lines(origins, target, _ORIGINS))
     if bulk:
         lines.extend(_generate_bulk_redirect_block())
-
-    # Cache-bypass is emitted BEFORE header transforms: a Cloudflare Cache Rule
-    # evaluates against the ORIGINAL viewer request, so the bypass condition
-    # (cookie/path/query) must be tested before a request-header-transform rule
-    # in the same CFF can mutate a header it might read. This mirrors Cloudflare's
-    # phase order (cache rules run before late request-header transforms) and the
-    # IR op order (cache rules are processed before header rules).
-    for op in bypasses:
-        lines.extend(_generate_op_js(op, target))
-
-    for op in headers:
-        lines.extend(_generate_op_js(op, target))
+    if headers:
+        lines.extend(l.replace("headers[k]", "request.headers[k]")
+                     for l in _section_lines(headers, target, _HEADERS))
+    if decide_cache:
+        lines.extend(_cache_decision_lines(cache, target))
 
     lines.append("  return request;")
     lines.append("}")
-    return "\n".join(lines)
+    return "\n".join(_add_helpers(lines))
 
 
 def generate_viewer_response_js(ir):
@@ -1418,12 +1427,6 @@ def generate_viewer_response_js(ir):
     # and preamble use.
     lines.append("  const request = event.request;")
 
-    # _qs helper — a uri.query condition renders `_qs(request.querystring)` here
-    # too; without the helper it's a ReferenceError. (viewer-response is always
-    # the CFF target, where querystring is a parsed object.)
-    if _cond_uses_query(all_ops):
-        lines.extend(_qs_helper_lines())
-
     # _cookieStr helper — a http.cookie condition on a response op rebuilds the
     # Cookie string from event.request.cookies (viewer-response is CFF).
     if _needs_cookie_str_helper(all_ops):
@@ -1435,12 +1438,12 @@ def generate_viewer_response_js(ir):
     if _has_continent_or_eu(all_ops):
         lines.extend(_generate_continent_preamble(all_ops))
 
-    for op in all_ops:
-        lines.extend(_generate_op_js(op, "response"))
+    lines.extend(l.replace("headers[k]", "response.headers[k]")
+                 for l in _section_lines(all_ops, "response", _HEADERS))
 
     lines.append("  return response;")
     lines.append("}")
-    return "\n".join(lines)
+    return "\n".join(_add_helpers(lines))
 
 
 
@@ -1519,16 +1522,29 @@ def main():
 
     # ── Phase 2: Content-hash dedup ──────────────────────────────────────────
 
+    kvs_hashes = {}
+    for san in all_vr:
+        kvs_path = os.path.join(output_dir, "terraform", "domains", san, "kvs-data.json")
+        if os.path.exists(kvs_path):
+            with open(kvs_path, "rb") as f:
+                content = f.read()
+                kvs_hashes[san] = (hashlib.sha256(content).hexdigest()[:12], content.decode())
+
+    def group_key(san, js):
+        # A function has one key value store, so it is shared only with the same data.
+        data = kvs_hashes[san][0] if "cf.kvs(" in js else ""
+        return hashlib.sha256((js + data).encode()).hexdigest()[:12]
+
     vr_groups = {}  # hash → {"js": str, "domains": [san, ...]}
     for san, js in all_vr.items():
-        h = hashlib.sha256(js.encode()).hexdigest()[:12]
+        h = group_key(san, js)
         vr_groups.setdefault(h, {"js": js, "domains": []})["domains"].append(san)
 
     vresp_groups = {}
     for san, js in all_vresp.items():
         if js is None:
             continue
-        h = hashlib.sha256(js.encode()).hexdigest()[:12]
+        h = group_key(san, js)
         vresp_groups.setdefault(h, {"js": js, "domains": []})["domains"].append(san)
 
     domain_cff_config = {}
@@ -1571,17 +1587,8 @@ def main():
 
     # ── Phase 3: Write files (atomic) ────────────────────────────────────────
 
-    # KVS dedup: hash ALL kvs-data.json BEFORE cleanup (files get deleted below)
     shared_kvs_groups = []  # list of {"name": str, "domains": [...], "content": str}
     shared_kvs_domains = []  # flat list of all domains using shared KVS
-    kvs_hashes = {}
-    for san in all_vr:
-        kvs_path = os.path.join(output_dir, "terraform", "domains", san, "kvs-data.json")
-        if os.path.exists(kvs_path):
-            with open(kvs_path, "rb") as f:
-                content = f.read()
-                kvs_hashes[san] = (hashlib.sha256(content).hexdigest()[:12], content.decode())
-
     if kvs_hashes:
         kvs_groups = {}
         for san, (h, _) in kvs_hashes.items():
@@ -1645,9 +1652,7 @@ def main():
         ]
         # Add KVS association if this shared CFF uses KVS (check JS content for cf.kvs)
         if "cf.kvs(" in cff["js"] and shared_kvs_groups:
-            # Safe to use domains[0]: if CFF content is identical, KVS data must also be
-            # identical (KVS keys are derived from the same rules). Different KVS content
-            # would produce different JS, which wouldn't be in the same CFF dedup group.
+            # group_key puts only domains with the same KVS data into one group.
             sample_san = cff["domains"][0]
             kvs_name = domain_to_shared_kvs.get(sample_san)
             if kvs_name:

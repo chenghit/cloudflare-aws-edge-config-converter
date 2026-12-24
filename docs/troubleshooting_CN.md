@@ -85,7 +85,7 @@
 
 ## Lambda@Edge 函数在 Destroy 时无法删除
 
-本工具不生成 Lambda@Edge 函数。只有你自己手动加过，比如用了报告里的默认缓存函数，才会遇到这个问题。
+本工具不生成 Lambda@Edge 函数。只有你自己手动加过，才会遇到这个问题。
 
 **问题**：`terraform destroy` 报错 `InvalidParameterValueException: Lambda was unable to delete ... because it is a replicated function`
 

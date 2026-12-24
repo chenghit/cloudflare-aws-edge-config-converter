@@ -200,7 +200,7 @@ else:
     # tests, never this concat). Guards against a future regression that wrongly routes */admin/*
     # through the derived host/path branch.
     check("#58 `*/admin/*` renders via the RECONSTRUCT branch (host+uri concat), redirect emitted",
-          "'https://' + request.headers.host.value + request.uri" in _fujs58
+          "'https://' + request.headers.host.value + _uri()" in _fujs58
           and "statusCode: 301" in _fujs58, f"js={_fujs58[:200]}")
 
 print("== FINDING (spine) 59: numeric-geo condition fields → processor NC after the authority flip ==")

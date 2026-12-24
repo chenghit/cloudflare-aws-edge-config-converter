@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdn_expr_parser import (
     parse_expression, extract_orp_headers, extract_orp_headers_from_raw,
     extract_kvs_triggers, extract_host_filter, extract_path_pattern_single,
-    iter_condition_children, host_filter_applies, host_leaf_is_routing,
+    iter_condition_children, fold_host, has_host_test,
     CACHE_BYPASS_HEADER,
     lower_literal_value, lower_dynamic_value, validate_viewer_op,
     LOWERED_EMPTY_DELETE_HEADER, VIEWER_RESPONSE_GAP_REASON,
@@ -22,13 +22,14 @@ from cdn_rhp_capabilities import (
     canonical_header as _canonical_rhp_header, security_capability,
 )
 from cdn_common import (clear_summary, emit_result, derive_cert_domain,
-                        pattern_contains, patterns_overlap, _bad_source_key)
+                        pattern_contains, patterns_overlap, op_runs_on_behavior,
+                        _bad_source_key)
 from cdn_rule_processors import (
     process_redirect_rule, process_rewrite_rule, process_config_rule,
     process_origin_rule, process_cache_rule, process_request_header_transform,
     process_response_header_transform, process_custom_error_rule,
     process_cloud_connector,
-    process_compression_rule,
+    process_compression_rule, take_dropped_branches, SSL_MODE_ORIGIN_PROTOCOL,
     IP_SRC_NON_CONVERTIBLE_PHASES,
 )
 
@@ -132,23 +133,58 @@ def load_ip_lists(config_path):
     return ip_lists
 
 
-def load_bulk_redirect_items(config_path):
-    """Load account-level bulk redirect list items → {list_name: [items]}."""
-    redirects = {}
+def load_bulk_redirects(config_path):
+    """The bulk redirect lists that an enabled rule uses, in rule order: (lists, problems).
+    lists: {list name: items}. problems: [{"list", "items", "reason"}] for lists that a rule uses in
+    a way CloudFront can't follow."""
     account_dir = latest_account_dir(config_path)
     if not account_dir:
-        return redirects
-
-    for f in globmod.glob(os.path.join(account_dir, "List-Items-redirect-*.txt")):
-        basename = os.path.basename(f)
-        m = re.match(r"List-Items-redirect-(.+)\.txt$", basename)
-        if not m:
-            continue
-        list_name = m.group(1)
+        return {}, []
+    prefix, files = "List-Items-redirect-", {}
+    for f in sorted(globmod.glob(os.path.join(account_dir, prefix + "*.txt"))):
         items = load_json_file(f)
         if items and isinstance(items, list):
-            redirects[list_name] = items
-    return redirects
+            files[os.path.basename(f)[len(prefix):-4]] = items
+    if not files:
+        return {}, []
+    try:
+        with open(os.path.join(account_dir, "Bulk-Redirect-Rules.txt")) as f:
+            ruleset = json.load(f).get("result")
+    except (OSError, ValueError):
+        ruleset = None
+    if not isinstance(ruleset, dict):       # older backups have no rules, only a list of rulesets
+        return files, [{"list": None, "items": [], "reason": BULK_RULES_NOT_READ}]
+    lists, problems = {}, []
+    for rule in ruleset.get("rules", []):
+        if not rule.get("enabled", True):
+            continue
+        source = rule.get("action_parameters", {}).get("from_list", {})
+        name = source.get("name", "")
+        items = files.get(re.sub(r'[/:*?"<>|\\ ]', "_", name), [])
+        cond, _ = parse_expression(rule.get("expression", ""))
+        if cond == {"field": "full_uri", "op": "in_list", "value": f"${name}"} \
+                and source.get("key", "http.request.full_uri") == "http.request.full_uri":
+            if items:
+                lists.setdefault(name, items)
+        else:
+            problems.append({"list": name, "items": items, "reason": (
+                "The bulk redirect rule has more conditions than \"the URL is in the list\", and the "
+                f"conversion doesn't support that: {rule.get('expression')}")})
+    return lists, problems
+
+
+BULK_RULES_NOT_READ = (
+    "The rules that turn bulk redirect lists on or off were not read, because the backup is from an "
+    "older version of the backup script. All lists were converted. Remove the ones that aren't in use, "
+    "or run the new backup script and convert again.")
+
+
+def parse_bulk_source(url):
+    """(scheme or None, host, path) of a bulk redirect's source URL. Scheme and path are optional."""
+    m = re.fullmatch(r"(?:(https?)://)?([^/?#]+)(.*)", url or "", re.I)
+    if not m:
+        return None, "", ""
+    return m[1] and m[1].lower(), m[2].lower(), m[3] or "/"
 
 
 def load_managed_transforms(zone_dir):
@@ -169,7 +205,8 @@ def load_managed_transforms(zone_dir):
 # Files the CDN pipeline CONSUMES (reads + converts) — NEVER ignored. RULE_FILES + the cloud
 # connector + the DNS marker (Managed-Transforms is already in RULE_FILES). Account-dir inputs
 # (IP-list / bulk-redirect List-Items) are consumed too but live outside the zone dir.
-_CDN_CONSUMED_ZONE_FILES = set(RULE_FILES.values()) | {CLOUD_CONNECTOR_FILE, "DNS.txt"}
+_CDN_CONSUMED_ZONE_FILES = set(RULE_FILES.values()) | {
+    CLOUD_CONNECTOR_FILE, "DNS.txt", "SSL.txt", "Cache-Level.txt"}
 _INACTIVE_SETTING_VALUES = ("off", "false", "0", "", "disabled", "none")
 
 # CURATED policy (docs/conversion-policy.md "Explicitly not converted"): the SEMANTIC category of a
@@ -257,6 +294,12 @@ def _feature_name_from_file(filename):
     return stem.replace("-", " ").replace("_", " ").strip()
 
 
+def _zone_setting(zone_dir, filename):
+    """The value of a zone setting file, or None when the backup doesn't have it."""
+    result = load_json_file(os.path.join(zone_dir, filename))
+    return result.get("value") if isinstance(result, dict) else None
+
+
 def scan_ignored_features(zone_dir):
     """Scan a zone backup dir for Cloudflare feature files the CDN pipeline does NOT read and bucket
     each (Block 3 — purely observational, reads nothing into the IR, NEVER raises). Buckets:
@@ -315,93 +358,72 @@ _RE_S3_HOST = re.compile(r"\.s3[.-]", re.I)
 
 
 def _is_s3_host(host):
-    return bool(host) and ".amazonaws.com" in host.lower() and bool(_RE_S3_HOST.search(host))
+    """True for an S3 REST endpoint, which CloudFront signs requests for (OAC). A website endpoint
+    is an ordinary web server that only speaks http."""
+    return (bool(host) and ".amazonaws.com" in host.lower() and bool(_RE_S3_HOST.search(host))
+            and not is_s3_website(host))
+
+
+def _s3_bucket(host):
+    return re.split(r"\.s3[.-]", (host or "").lower())[0]
+
+
+def is_s3_website(host):
+    return bool(re.search(r"\.s3-website[.-][a-z0-9-]+\.amazonaws\.com$", host or "", re.I))
 
 
 # ── domain matching ──────────────────────────────────────────────────────────
 
-def hostname_matches(hostname, pattern):
-    """Check if hostname matches a pattern (supports wildcard *)."""
-    if pattern == hostname:
-        return True
-    if pattern.startswith("*."):
-        suffix = pattern[1:]  # .example.com
-        return hostname.endswith(suffix) or hostname == pattern[2:]
-    return False
+def rule_applies_to_domain(host_filter, hostname, apex_domain=None, own_records=()):
+    """True unless the rule's condition can't be true for any request of this domain."""
+    return host_filter is None or fold_host(host_filter, hostname, own_records) is not False
 
 
-def rule_applies_to_domain(host_filter, hostname, apex_domain):
-    """Check if a rule with the given host filter applies to this domain.
-
-    The host filter is None (global) or a host-condition tree; it is evaluated
-    against this CONCRETE distribution hostname via hostname_matches (which
-    handles zone wildcards). See extract_host_filter / host_filter_applies —
-    evaluating against real hostnames avoids the unsound wildcard set algebra
-    the previous include/exclude representation used.
-    """
-    return host_filter_applies(host_filter, hostname, hostname_matches)
-
-
-def _host_leaf_consumed_for_routing(cond):
-    """True if this leaf is a host test the router consumed for distribution
-    scoping (host eq/in/ne/not_in/wildcard) and is therefore redundant on the
-    distribution the rule was routed to — safe to strip. A `host` leaf the
-    router does NOT consume is a LIVE predicate that must be KEPT and rendered,
-    not dropped: `len(http.host) gt 5` (size_check), `http.host contains "x"`.
-    full_uri leaves carry a host_pattern but their PATH part still matters, so
-    they are never stripped (host_leaf_is_routing guards on field == "host").
-    Single source of truth: cdn_expr_parser.host_leaf_is_routing."""
-    return host_leaf_is_routing(cond)
-
-
-def _strip_host_condition(cond):
-    """Remove the now-redundant host test once the rule is routed to a single
-    host's distribution.
-
-    The CDN pipeline builds one CloudFront distribution per proxied host, and
-    rule_applies_to_domain() has ALREADY decided this rule belongs to this
-    distribution (honoring include/exclude host filters). A host leaf the router
-    consumed is redundant and always-true for this distribution — a positive
-    `host eq x` (we ARE x) and, crucially, a negated `host ne x` / `not_eq x`
-    too (an exclude-x rule only reaches a non-x distribution, where `host != x`
-    holds). Strip ONLY those (see _host_leaf_consumed_for_routing); a live host
-    predicate like `len(host) gt 5` is kept. If stripping empties the condition,
-    return {"always": True} (NOT None — the op must keep a condition for
-    validate-chunk Check11). Non-host leaves and OR/NOT (whose membership the
-    classifier already resolved) are left as-is.
-    """
+def _strip_host_condition(cond, hostname, own_records=()):
+    """Remove the host tests that are always true or false on this domain's distribution, so that
+    `host eq x and path eq /api` becomes the /api behavior."""
     if cond is None:
         return None
-    if "logic" not in cond:
-        if _host_leaf_consumed_for_routing(cond):
-            return {"always": True}  # router consumed it -> redundant here
-        # Non-host leaf, live host predicate, or full_uri (path still matters).
-        return cond
-    if cond["logic"] == "and":
-        kept = [p for p in cond.get("parts", [])
-                if not _host_leaf_consumed_for_routing(p)]
-        if not kept:
-            return {"always": True}  # was only routing-host conjuncts -> unconditional
-        if len(kept) == 1:
-            return kept[0]
-        return {**cond, "parts": kept}
-    # OR / NOT: leave as-is (the classifier already resolved membership).
-    return cond
+    folded = fold_host(cond, hostname, own_records)
+    return {"always": folded} if isinstance(folded, bool) else folded
 
 
-def _strip_host_in_result(result):
+def cond_is_always(cond):
+    return cond is None or bool(cond.get("always"))
+
+
+def _no_distribution_settings(result, hostname):
+    """A rule for one host of a wildcard record can't change the settings of the distribution."""
+    def check(r):
+        if not r or r.get("type") not in ("distribution_setting", "custom_error_response"):
+            return r
+        return {"type": "non_convertible", "cf_source_rule": r.get("cf_source_rule", ""),
+                "description": r.get("description", ""),
+                "owned_key_segments": r.get("owned_key_segments"),
+                "reason": (f"The setting applies to a whole distribution, and the rule covers only some "
+                           f"hosts of {hostname}. Give those hosts their own DNS record in Cloudflare "
+                           "and convert again.")}
+    return [check(r) for r in result] if isinstance(result, list) else check(result)
+
+
+def _strip_host_in_result(result, hostname, own_records=()):
     """Strip the redundant host test from a processor result's `condition`
     in place (the processor re-parsed the expression into its own condition)."""
     if isinstance(result, dict) and result.get("condition") is not None:
-        result["condition"] = _strip_host_condition(result["condition"])
+        result["condition"] = _strip_host_condition(result["condition"], hostname, own_records)
 
 
 # ── IR assembly ──────────────────────────────────────────────────────────────
 
+def sanitize_hostname(hostname):
+    """Folder and Terraform name of a domain."""
+    return hostname.replace("*", "wildcard").replace(".", "_").replace("-", "_")
+
+
 def make_empty_ir(domain_config):
     """Create empty IR structure for a domain."""
     hostname = domain_config["hostname"]
-    sanitized = hostname.replace(".", "_").replace("-", "_")
+    sanitized = sanitize_hostname(hostname)
     return {
         "metadata": {
             "hostname": hostname,
@@ -658,16 +680,22 @@ def _resolve_owned_keys(ir, source_kind, source_id, owned_pointers=None):
     return [(source_kind, source_id, p) for p in known if p in chosen]
 
 
+# Cloudflare keeps a cacheable 200 response for 120 minutes when the origin sends no
+# Cache-Control. It has no upper limit for the origin's max-age, so max is one year.
+DEFAULT_TTL = {"min": 0, "default": 7200, "max": 31536000}
+
+
 def make_default_behavior(domain_config, origin_content):
     """Create the default cache behavior."""
     hostname = domain_config["hostname"]
-    sanitized = hostname.replace(".", "_").replace("-", "_")
+    sanitized = sanitize_hostname(hostname)
     return {
         "path_pattern": "*",
         "precedence": 0,
         "distribution_settings": {
             "viewer_protocol_policy": "redirect-to-https",
             "minimum_protocol_version": "TLSv1.2_2021",
+            "origin_protocol": None,    # set by an `ssl` Configuration Rule
             "http_version": "http2and3",
             "is_ipv6_enabled": True,
             "price_class": "PriceClass_All",
@@ -686,8 +714,8 @@ def make_default_behavior(domain_config, origin_content):
         },
         "cache_policy": {
             "caching_disabled": False,
-            "ttl": {"min": 0, "default": 7200, "max": 86400},
-            "cache_key": {"headers": [], "cookies": [], "query_strings": "none",
+            "ttl": dict(DEFAULT_TTL),
+            "cache_key": {"headers": [], "cookies": [], "query_strings": "all",
                          "query_strings_list": [], "query_strings_exclude": []},
             "enable_gzip": True,
             "enable_brotli": True,
@@ -737,6 +765,8 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
     # Ensure default behavior exists
     default_beh = find_or_create_behavior(ir, "*", domain_config, origin_content)
 
+    own_records = domain_config.get("own_records", ())
+
     # Process rules in Cloudflare execution order
     rule_order = [
         ("redirect", process_redirect_rule),
@@ -761,7 +791,7 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
             cond, raw_expr = parse_expression(expr)
             hosts = extract_host_filter(cond, raw_expr or expr)
 
-            if not rule_applies_to_domain(hosts, hostname, apex):
+            if not rule_applies_to_domain(hosts, hostname, apex, own_records):
                 continue
 
             # Assign the UNIQUE internal unit id (display id stays cf_source_rule). This
@@ -774,23 +804,38 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
             ir["_inventory"].extend(_inventory_keys_for_rule(rule, source_id=unit_id))
             ir["_seq"] += 1  # source-processing order for this rule
             result = processor(rule, ip_lists, phase)
+            dropped = take_dropped_branches(result)
 
             # This rule is now scoped to this host's distribution, so the host
             # test is redundant — strip it from both the loop cond and each
             # result's condition (the processor re-parsed the expr into its own
             # `condition`). This is what lets `host eq x AND uri.path eq /api`
             # reduce to the `/api` behavior instead of looking "compound".
-            cond = _strip_host_condition(cond)
+            cond = _strip_host_condition(cond, hostname, own_records)
+            if hostname.startswith("*.") and has_host_test(cond) and rule_type != "redirect":
+                result = _no_distribution_settings(result, hostname)
             # Handle list results (config rules, header transforms)
-            if isinstance(result, list):
-                for r in result:
-                    _strip_host_in_result(r)
-                    _place_result(ir, r, domain_config, origin_content, cond, expr,
-                                  source_id=unit_id)
-            else:
-                _strip_host_in_result(result)
-                _place_result(ir, result, domain_config, origin_content, cond, expr,
-                              source_id=unit_id)
+            results = result if isinstance(result, list) else [result]
+            for r in results:
+                _strip_host_in_result(r, hostname, own_records)
+            # False: only the branch that was left out applied to this domain.
+            left_out = [r for r in results if r and (r.get("condition") or {}).get("always") is False]
+            reason = " ".join(["The part of the condition that applies to this domain can't be converted.", *dropped])
+            if left_out and len(left_out) == len(results):
+                claim_non_convertible(ir, "rule", unit_id, reason=reason, description=rule.get("description", ""),
+                                      legacy_cf_source_rule=rule.get("id", ""))
+                continue
+            for part in [] if left_out else dropped:
+                default_beh["non_convertible"].append({
+                    "cf_source_rule": rule.get("id", ""),
+                    "description": rule.get("description", ""),
+                    "reason": f"Converted without one part of its `or` condition. {part}",
+                })
+            for r in results:
+                if any(r is dead for dead in left_out):
+                    _mark_result_non_convertible(ir, r, reason, expr, "rule", unit_id)
+                else:
+                    _place_result(ir, r, domain_config, origin_content, cond, expr, source_id=unit_id)
 
     # Process Cloud Connector rules
     for cc_index, rule in enumerate(all_rules.get("cloud_connector", [])):
@@ -799,7 +844,7 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
         expr = rule.get("expression", "true")
         cond, raw_expr = parse_expression(expr)
         hosts = extract_host_filter(cond, raw_expr or expr)
-        if not rule_applies_to_domain(hosts, hostname, apex):
+        if not rule_applies_to_domain(hosts, hostname, apex, own_records):
             continue
         unit_id = _assign_unit_id(ir, rule, "cloud_connector", "cloud_connector", cc_index)
         if rule.get("id"):
@@ -813,8 +858,8 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
                                  "parameters": rule.get("parameters", {})}))
         ir["_seq"] += 1
         result = process_cloud_connector(rule, ip_lists, "")
-        cond = _strip_host_condition(cond)
-        _strip_host_in_result(result)
+        cond = _strip_host_condition(cond, hostname, own_records)
+        _strip_host_in_result(result, hostname, own_records)
         _place_result(ir, result, domain_config, origin_content, cond, expr,
                       source_kind="cloud_connector", source_id=unit_id)
 
@@ -835,6 +880,10 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
     # KVS scans below (they read the finished behaviors). This is what makes
     # Cloudflare rule-stacking correct on CloudFront's no-inheritance behaviors.
     _replay_native_effects(ir, domain_config, origin_content)
+
+    _leave_s3_for_other_origins(ir)
+    _set_origin_protocol(ir, domain_config.get("zone_ssl"))
+    _warn_rewrites_into_behaviors(ir)
 
     # Collect ORP headers across all behaviors
     for beh in ir["cache_behaviors"]:
@@ -869,22 +918,7 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
                 if "ip.src.is_in_european_union" in raw:
                     ir["metadata"]["kvs_requirements"]["needs_eu"] = True
 
-    # Cache-bypass: whitelist the buster header in the cache key. The viewer
-    # request CFF is SHARED across all of a domain's behaviors, so a cache_bypass
-    # op (even one scoped to a single path) may inject the buster on any behavior
-    # the shared CFF runs on. The buster only forces a miss if it's part of that
-    # behavior's cache key — so if ANY behavior carries a cache_bypass op, add the
-    # header to EVERY behavior's cache-key header whitelist. Harmless where the
-    # CFF never injects it (absent header = one shared empty value = normal
-    # caching — verified live). Same constant the CFF codegen writes, so the
-    # injected header and the cache-key header can't drift (avoids a split-brain).
-    if any(op.get("type") == "cache_bypass"
-           for beh in ir["cache_behaviors"]
-           for op in beh["viewer_request_ops"]):
-        for beh in ir["cache_behaviors"]:
-            hdrs = beh["cache_policy"]["cache_key"]["headers"]
-            if CACHE_BYPASS_HEADER not in hdrs:
-                hdrs.append(CACHE_BYPASS_HEADER)
+    _decide_caching_per_behavior(ir)
 
     # INVARIANT (reviewer's "every enabled rule must have an output"): every rule
     # that entered processing must leave a trace — a native effect, a viewer op, a
@@ -915,6 +949,101 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
 _BUILD_INTERNAL_KEYS = ("_native_effects", "_entered_rule_ids", "_accounted_rule_ids",
                         "_seq", "_unit_ids", "_kvs_index",
                         "_native_applied", "_native_overlap_nc")
+
+
+def _leave_s3_for_other_origins(ir):
+    """An Origin Rule that sends paths of an S3 site to another host needs that host as the origin
+    of their cache behaviors. A behavior with the S3 origin leaves out the visitor's cookies and
+    Authorization header."""
+    behaviors = ir["cache_behaviors"]
+    overrides = sorted((op for b in behaviors for op in b["viewer_request_ops"]
+                        if op["type"] == "origin_override" and op["params"].get("origin_host")),
+                       key=lambda op: op["seq"])
+    order = [b["path_pattern"] for b in behaviors]
+    for index, beh in enumerate(behaviors):
+        pattern = beh["path_pattern"]
+        if not beh["origin"]["s3_origin"]:
+            continue
+        for op in overrides:
+            host = op["params"]["origin_host"]
+            scopes = _native_cache_scopes(op["condition"]) or []
+            if any(pattern_contains(s, pattern) for s in scopes):
+                beh["origin"].update(domain=host, s3_origin=False)
+            # The first behavior that matches gets the request, so only an earlier one matters.
+            elif not scopes and op_runs_on_behavior(op["scope_pattern"], pattern) or any(
+                    s in order[index:] and patterns_overlap(s, pattern) and not pattern_contains(pattern, s)
+                    for s in scopes):
+                ir["metadata"]["conversion_warnings"].append(
+                    f"Origin rule \"{op['description']}\" also matches requests of the cache behavior "
+                    f"`{pattern}`, whose origin is S3. These requests reach {host} without cookies and "
+                    "without the Authorization header. Test them, or use paths that don't overlap.")
+
+
+def _set_origin_protocol(ir, zone_ssl):
+    """Cloudflare's SSL mode says whether it connects to the origin with http or https: a
+    Configuration Rule for the domain, else the zone's setting."""
+    protocol = ir["cache_behaviors"][0]["distribution_settings"]["origin_protocol"]
+    protocol = protocol or SSL_MODE_ORIGIN_PROTOCOL.get(zone_ssl)
+    warnings = ir["metadata"]["conversion_warnings"]
+    for beh in ir["cache_behaviors"]:
+        origin = beh["origin"]
+        if origin["s3_origin"]:
+            continue
+        http = is_s3_website(origin["domain"]) or protocol == "http"
+        origin["protocol"], origin["port"] = ("http", 80) if http else ("https", 443)
+        if not protocol and not http:
+            msg = ("The SSL mode (`SSL.txt`) was not read because the backup doesn't contain it. CloudFront "
+                   "connects to your origins with https. If the mode is Flexible or Off, run the new "
+                   "backup script and convert again.")
+            if msg not in warnings:
+                warnings.append(msg)
+        for op in beh["viewer_request_ops"]:
+            if op["type"] != "origin_override":
+                continue
+            p = op["params"]
+            if is_s3_website(p.get("origin_host")):
+                p["origin_protocol"] = "http"
+                p.setdefault("origin_port", 80)
+            elif protocol and p.get("origin_port"):
+                p["origin_protocol"] = protocol
+
+
+def _warn_rewrites_into_behaviors(ir):
+    """CloudFront chooses the cache behavior by the path from before the rewrite, Cloudflare's Cache
+    Rules use the path from after it."""
+    for beh in ir["cache_behaviors"]:
+        for op in beh["viewer_request_ops"]:
+            target = _rewrite_target_pattern(op["params"].get("path_lowered")) \
+                if op["type"] == "rewrite" else None
+            if not target:
+                continue
+            hit = [b["path_pattern"] for b in ir["cache_behaviors"] if b["path_pattern"] != "*"
+                   and patterns_overlap(target, b["path_pattern"])
+                   and not pattern_contains(b["path_pattern"], op["scope_pattern"])
+                   and any(e["scope"] == b["path_pattern"] for e in ir["_native_effects"])]
+            if hit:
+                ir["metadata"]["conversion_warnings"].append(
+                    f"Rewrite rule \"{op['description']}\" changes the path to `{target}`. CloudFront has "
+                    "already chosen the cache behavior by the original path, so the settings of "
+                    f"{', '.join(f'`{p}`' for p in hit)} don't apply to rewritten requests. Add a Cache Rule "
+                    "for the original path if they should.")
+
+
+def _rewrite_target_pattern(lowered):
+    """A pattern for the paths a rewrite can produce, or None when its start isn't fixed."""
+    if not lowered:
+        return None
+    if lowered["kind"] == "literal":
+        return lowered["value"]
+    node = lowered["ast"]
+    args = node.get("args") or [{}]
+    if node.get("func") == "concat":
+        text = args[0].get("value") if args[0].get("type") == "literal" else ""
+    elif node.get("func") in ("regex_replace", "wildcard_replace"):
+        text = args[2].get("value", "").split("$")[0]
+    else:
+        return None
+    return text + "*" if str(text).startswith("/") else None
 
 
 def _strip_build_internals(ir):
@@ -1365,7 +1494,7 @@ def _mark_result_non_convertible(ir, result, reason, expr=None, source_kind="rul
     whole unit. `source_id` is the internal ledger unit id (defaults to the display id)."""
     if source_id is None:
         source_id = result.get("cf_source_rule", "")
-    full_reason = f"{reason}. Scope: {result.get('raw_expression') or expr or '(complex)'}"
+    full_reason = f"{reason.rstrip('.')}. Scope: {result.get('raw_expression') or expr or '(complex)'}"
     claim_non_convertible(
         ir, source_kind, source_id,
         reason=full_reason, description=result.get("description", ""),
@@ -1395,14 +1524,6 @@ def _mark_result_lossy(ir, result, reason):
 # every effect whose SCOPE PATTERN contains that behavior's path (last write wins).
 
 
-def _resolved_vpp(ir):
-    """The distribution's resolved ViewerProtocolPolicy (from the default behavior).
-    Config rules (phase 3) set it before cache rules (phase 5) are placed, so at
-    placement time this is the effective value for the full_uri https-scheme check."""
-    return ir["cache_behaviors"][0]["distribution_settings"].get(
-        "viewer_protocol_policy", "redirect-to-https")
-
-
 def _warn_case_insensitive_native(ir, condition, pattern, source):
     """Emit a non-fatal case-difference warning when a NATIVE path pattern is
     derived from a case-INSENSITIVE Cloudflare wildcard (per user's decision: still
@@ -1411,6 +1532,12 @@ def _warn_case_insensitive_native(ir, condition, pattern, source):
     De-duplicated per (rule, pattern)."""
     if not isinstance(condition, dict) or "logic" in condition:
         return
+    if pattern != "*" and _query_can_match(condition, pattern):
+        name = source.get("description") or source.get("cf_source_rule") or "(cache)"
+        msg = (f"Rule \"{name}\" compares the path together with the query string. The cache behavior "
+               f"'{pattern}' looks at the path only, so it also matches requests with another query string.")
+        if msg not in ir["metadata"].setdefault("conversion_warnings", []):
+            ir["metadata"]["conversion_warnings"].append(msg)
     if not _pattern_case_insensitive_letters(condition, pattern):
         return
     rid = source.get("cf_source_rule", "")
@@ -1664,7 +1791,8 @@ def _append_viewer_op(beh, phase, *, type, cf_source_rule, description, conditio
 # The per-op INTERNAL provenance keys _append_viewer_op writes — stripped from every
 # persisted viewer op by _strip_build_internals once the ledger channels have consumed them.
 _VIEWER_OP_INTERNAL_KEYS = ("_source_kind", "_source_id", "_owned_key_segments",
-                            "_outcome_status", "_outcome_reason", "_owner_refs")
+                            "_outcome_status", "_outcome_reason", "_owner_refs",
+                            "_cache_patterns", "_cache_exact")
 
 
 def _record_native_effect(ir, scope_pattern, kind, params, source,
@@ -1735,13 +1863,8 @@ def _apply_native_effect(beh, kind, params, seq=0):
         cp["ttl"]["min"] = cp["ttl"]["default"] = cp["ttl"]["max"] = ttl
         return {"ttl"}
     elif kind == "ttl_respect_origin":
-        # RESET to factory TTL (CachingOptimized-like defaults) — undoes a prior
-        # override at this scope. Must match make_default_behavior's ttl.
-        cp["ttl"]["min"], cp["ttl"]["default"], cp["ttl"]["max"] = 0, 7200, 86400
+        cp["ttl"].update(DEFAULT_TTL, **params)     # RESET: undoes a prior override at this scope
         return {"ttl"}
-    elif kind == "caching_enabled":
-        cp["caching_disabled"] = False       # RESET: undoes a prior cache=false
-        return {"caching"}
     elif kind == "cache_key":
         # cache_key updates PER FIELD — the query-string selector and the header list are
         # INDEPENDENT slots (a later query rule must not overwrite an earlier header rule).
@@ -1752,11 +1875,9 @@ def _apply_native_effect(beh, kind, params, seq=0):
                 slots.add("cache_key.query")
         if "headers" in params:
             cp["cache_key"]["headers"] = params["headers"]
+            cp["cache_key"]["cookies"] = params["cookies"]
             slots.add("cache_key.headers")
         return slots
-    elif kind == "caching_disabled":
-        cp["caching_disabled"] = True
-        return {"caching"}
     elif kind == "compression":
         cp["enable_gzip"] = params.get("enable_gzip", True)
         cp["enable_brotli"] = params.get("enable_brotli", True)
@@ -1810,7 +1931,7 @@ def _apply_native_effect(beh, kind, params, seq=0):
         return {("rhp_custom", seq)}   # APPEND semantics → unique slot, never overwritten
     elif kind == "origin":
         beh["origin"]["domain"] = params.get("origin_host", beh["origin"]["domain"])
-        beh["origin"]["s3_origin"] = "s3." in (params.get("origin_host") or "")
+        beh["origin"]["s3_origin"] = _is_s3_host(beh["origin"]["domain"])
         return {"origin"}
     return set()
 
@@ -2089,7 +2210,7 @@ def _place_result(ir, result, domain_config, origin_content, cond, expr,
         # native effect scoped to its path; the replay pass applies it to every
         # behavior that path contains (and reports a cross-overlap). A scope that
         # isn't a single pattern (raw / multi-path OR) can't be honored → report.
-        scope, reason = native_placement(result.get("condition") or cond, _resolved_vpp(ir))
+        scope, reason = native_placement(result.get("condition") or cond)
         if reason:
             _mark_result_non_convertible(ir, result, reason, expr, source_kind, source_id)
             return
@@ -2113,7 +2234,7 @@ def _place_result(ir, result, domain_config, origin_content, cond, expr,
         # now routes to a viewer-response CFF marked LOSSY — cors_config isn't a faithful
         # static-set substitute and custom_headers_config rejects CORS names; the native
         # rhp_cors machinery stays for a FUTURE semantic CORS conversion, not this path).
-        scope, reason = native_placement(result.get("condition"), _resolved_vpp(ir))
+        scope, reason = native_placement(result.get("condition"))
         if reason:
             _mark_result_non_convertible(
                 ir, result,
@@ -2130,96 +2251,8 @@ def _place_result(ir, result, domain_config, origin_content, cond, expr,
         return
 
     if rtype == "cache_setting":
-        # status_code_ttl (per-status-code edge cache duration) has no CloudFront
-        # equivalent — record it once, before the rule fans out to behaviors.
-        if "status_code_ttl" in result.get("params", {}):
-            _mark_status_code_ttl_non_convertible(ir, result, source_kind, source_id)
-            result["params"].pop("status_code_ttl", None)
-
-    if rtype == "cache_setting" and result.get("params", {}).get("bypass"):
-        # Cache bypass = "don't serve this from cache; always go to origin".
-        # CloudFront can't conditionally skip the cache at request time, so:
-        #   - UNCONDITIONAL bypass (host-stripped condition is always/None) → the
-        #     whole behavior never caches: use the managed CachingDisabled policy.
-        #   - CONDITIONAL bypass (a real request-time predicate: cookie, path,
-        #     query, …) → a viewer-request CFF forces a guaranteed cache MISS for
-        #     matching requests by injecting a unique cache-buster header that is
-        #     part of the cache key. Represented as a `cache_bypass` op so it runs
-        #     through the normal viewer_request_ops placement + codegen.
-        bcond = result.get("condition")
-        # An UNPARSEABLE condition (raw_expression, no structured cond) must NOT
-        # be treated as unconditional — that would disable caching for the WHOLE
-        # behavior when the rule really only meant to bypass a specific subset
-        # (e.g. any(uri.args["x"][*]=="v"), which we don't convert). Silent
-        # over-bypass. Report it non-convertible instead.
-        if result.get("raw_expression") and not bcond:
-            _mark_cache_non_convertible(ir, result, expr, source_kind, source_id)
-            return
-        if bcond is None or bcond.get("always"):
-            # Unconditional (after host-strip) → CachingDisabled on the scoped
-            # behavior. Record as a native effect so it stacks in source order and
-            # covers every behavior its path contains (a site-wide `*` bypass turns
-            # caching off on every ordered behavior too — none inherit the default).
-            path = _extract_path_from_result(result, cond, expr)
-            _record_native_effect(ir, path, "caching_disabled", {}, result,
-                                  source_kind, source_id, owned_key_segments=[["cache"]])
-            return
-        # Conditional → re-tag as a cache_bypass viewer-request op and fall
-        # through to the generic viewer_request_ops placement below. This is re-tagged
-        # HERE (not by a processor), so stamp the explicit EXACT status the generic tail
-        # now requires — a conditional cache-buster CFF is a faithful conversion. CLEAR the
-        # cache_setting params (bypass/ttl/…): the generator's cache_bypass branch reads NONE
-        # of them (it injects the fixed cache-buster header), and the viewer-op contract rejects
-        # any unknown param — a leftover `bypass` leaf would falsely ride the op (round-27
-        # finding 2). The condition already carries what the CFF needs.
-        result["type"] = "cache_bypass"
-        result["params"] = {}
-        result["outcome_status"] = OUTCOME_EXACT
-        rtype = "cache_bypass"
-
-    if rtype == "cache_setting":
-        # OR cache rule: try to split into one behavior per path. OR is now a
-        # structured {"logic":"or"} condition (no longer deferred to raw), so
-        # read it from the condition. A raw_expression still means genuinely
-        # unparseable — route that (and any non-splittable OR) to Lambda@Edge.
-        result_cond = result.get("condition")
-        if (result_cond and result_cond.get("logic") == "or") or \
-           (result.get("raw_expression") and not result_cond):
-            or_paths = _try_split_or_cache_paths(result_cond)
-            if or_paths:
-                # One native effect per path branch (each a single pattern); replay
-                # stacks them in source order like any other cache effect.
-                for path in or_paths:
-                    _record_cache_effects(ir, path, result, domain_config, origin_content,
-                                          source_kind, source_id)
-                return
-            # Non-splittable OR → can't be expressed as CloudFront path behaviors.
-            _mark_cache_non_convertible(ir, result, expr, source_kind, source_id)
-            return
-        # Fan out to one *.ext effect per extension ONLY when the condition is
-        # PURELY an extension set. A sibling scope (host eq x and ext in [...])
-        # must NOT fan out — that would apply the cache setting to *.pdf on every
-        # host, dropping the host scope. In that case fall through to the normal
-        # single-path placement below (which keeps the host/path scope).
-        result_cond = result.get("condition") or cond
-        exts = _extract_extensions_from_condition(result_cond)
-        if len(exts) > 1 and _condition_is_pure_extension(result_cond):
-            for ext in exts:
-                _record_cache_effects(ir, f"*.{ext}", result, domain_config, origin_content,
-                                      source_kind, source_id)
-            return
-        # A cache setting is native (per behavior), so its condition MUST be
-        # representable as a single path pattern. After host-stripping, a still-
-        # compound scope (ip.src.country, a multi-field AND, a NOT) can't be —
-        # applying it to `_extract_path_from_result`'s best-effort `*` would widen
-        # it site-wide. Report non-convertible instead of silently dropping.
-        if not _cache_cond_is_single_path(result_cond, _resolved_vpp(ir)):
-            _mark_cache_non_convertible(ir, result, expr, source_kind, source_id)
-            return
-        path = _extract_path_from_result(result, cond, expr)
-        _warn_case_insensitive_native(ir, result_cond, path, result)
-        _record_cache_effects(ir, path, result, domain_config, origin_content,
-                              source_kind, source_id)
+        _place_cache_setting(ir, result, domain_config, origin_content, cond, expr,
+                             source_kind, source_id)
         return
 
     if rtype == "cloud_connector":
@@ -2227,7 +2260,7 @@ def _place_result(ir, result, domain_config, origin_content, cond, expr,
         # Record as an ordered origin effect; replay re-points every behavior its
         # scope contains. A non-single-pattern scope → report (would re-point the
         # whole distribution or drop).
-        scope, reason = native_placement(result.get("condition") or cond, _resolved_vpp(ir))
+        scope, reason = native_placement(result.get("condition") or cond)
         if reason:
             _mark_result_non_convertible(ir, result, reason, expr, source_kind, source_id)
             return
@@ -2236,24 +2269,39 @@ def _place_result(ir, result, domain_config, origin_content, cond, expr,
                               source_kind, source_id)
         return
 
-    # Drop a redundant S3 origin-override. Cloudflare pointing at an S3 bucket
-    # needs an Origin Rule that rewrites the Host header to the bucket name (S3
-    # routes by Host). On CloudFront+OAC that handling is UNNECESSARY: OAC signs
-    # the request (SigV4) and CloudFront sets Host to the origin (bucket) domain
-    # automatically — re-setting it via cf.updateRequestOrigin is at best noise
-    # and can interfere with signing. So for an S3 origin, drop an origin_override
-    # that only re-points Host/origin at the bucket (no genuinely different,
-    # non-S3 origin). A real cross-origin override (to a non-S3 host) is kept.
+    # A Cloudflare zone with an S3 origin needs an Origin Rule that sets the Host header to the
+    # bucket name (S3 finds the bucket by Host). With OAC, CloudFront signs the request and sets
+    # Host itself, so a rule for the SAME bucket needs nothing. Any other bucket or Host is a
+    # different destination.
     if rtype == "origin_override" and domain_config.get("origin_type") == "s3":
-        ov_origin = result.get("params", {}).get("origin_host") or ""
-        if not ov_origin or _is_s3_host(ov_origin):
-            # Redundant on CloudFront+OAC — the origin rule's intent (route to the S3 bucket with the
-            # right Host) is achieved NATIVELY (OAC signs SigV4, CloudFront sets Host to the bucket
-            # domain). So this is an EXACT NO-OP conversion, NOT an untracked drop: claim the whole
-            # unit EXACT (exact_noop) so its source leaves aren't a silent drop the finalize gate flags.
-            claim_decision(ir, _resolve_owned_keys(ir, source_kind, source_id, None),
-                           OUTCOME_EXACT, exact_noop=True)
-            return  # redundant on CloudFront+OAC — dropped (claimed EXACT no-op above)
+        p = result.get("params", {})
+        target = p.get("origin_host") or p.get("host_header") or ""
+        if not target or _is_s3_host(target):
+            if not target or _s3_bucket(target) == _s3_bucket(origin_content):
+                claim_decision(ir, _resolve_owned_keys(ir, source_kind, source_id, None),
+                               OUTCOME_EXACT, exact_noop=True)
+                ir.setdefault("_accounted_rule_ids", set()).add(result.get("cf_source_rule"))
+            else:
+                _mark_result_non_convertible(
+                    ir, result, f"The rule sends requests to another S3 bucket ({target}). The conversion "
+                    "supports one bucket per path. A CloudFront Function can switch the bucket with "
+                    "`cf.updateRequestOrigin` and `originAccessControlConfig`, which you have to add by hand.",
+                    expr, source_kind, source_id)
+            return
+        scopes = _native_cache_scopes(result.get("condition") or cond)
+        if scopes is None:
+            _mark_result_non_convertible(
+                ir, result, f"The rule sends some requests of a path to `{target}` and the others to S3. An S3 "
+                "origin gets no cookies and no Authorization header from CloudFront, so the two need "
+                "different paths.", expr, source_kind, source_id)
+            return
+        if not p.get("origin_host"):
+            _mark_result_non_convertible(
+                ir, result, f"The rule sets the Host header to `{target}` for an S3 origin. CloudFront must send "
+                "the bucket name as Host, because it signs the request.", expr, source_kind, source_id)
+            return
+        for scope in scopes:
+            find_or_create_behavior(ir, scope, domain_config, origin_content)
 
     # Drop a no-op origin_override — an Origin Rule with no origin host, port,
     # host_header, or sni has nothing to convert. Keeping it would emit an empty
@@ -2301,12 +2349,13 @@ def _place_result(ir, result, domain_config, origin_content, cond, expr,
     # referring op's status/reason (the shared entry itself has no global status — it can
     # serve an EXACT header and a LOSSY op at once). _append_kvs_entry merges by full
     # contribution so no referrer is lost and conflicting statuses both survive.
-    _collect_kvs_ip_entries(ir, op_entry.get("condition"),
-                            {"source_kind": op_entry["_source_kind"],
-                             "source_id": op_entry["_source_id"],
-                             "owned_key_segments": op_entry["_owned_key_segments"],
-                             "outcome_status": op_entry["_outcome_status"],
-                             "outcome_reason": op_entry["_outcome_reason"]})
+    _collect_kvs_ip_entries(ir, op_entry.get("condition"), _op_owner_ref(op_entry))
+
+
+def _op_owner_ref(op):
+    return {"source_kind": op["_source_kind"], "source_id": op["_source_id"],
+            "owned_key_segments": op["_owned_key_segments"],
+            "outcome_status": op["_outcome_status"], "outcome_reason": op["_outcome_reason"]}
 
 
 def _collect_kvs_ip_entries(ir, condition, owner_ref):
@@ -2332,34 +2381,20 @@ def _collect_kvs_ip_entries(ir, condition, owner_ref):
             _append_kvs_entry(ir, f"ip:{list_name}:{ip}", "1", [owner_ref])
 
 
-def _try_split_or_cache_paths(condition):
-    """Try to split a top-level OR condition into individual path patterns.
-
-    Takes the STRUCTURED condition (OR is now parsed into {"logic":"or",...} —
-    it is no longer deferred to raw text). Returns a list of CloudFront path
-    patterns if the condition is an OR whose every branch is a single
-    path-based leaf, or None otherwise (caller then routes to Lambda@Edge).
-    """
-    if not isinstance(condition, dict) or condition.get("logic") != "or":
-        return None
-    parts = condition.get("parts", [])
-    if len(parts) < 2:
-        return None
-    paths = []
-    for part in parts:
-        # Each branch must be a single path leaf — a nested logic node or a
-        # non-path field can't map to a per-path cache behavior.
-        if "logic" in part:
-            return None
-        pp = extract_path_pattern_single(part)
-        if not pp or pp == "*":
-            return None  # branch doesn't yield a specific path
-        paths.append(pp)
-    return paths
+def _path_superset(leaf):
+    """A path pattern that covers every request a leaf can match. For fields that include the
+    query (`http.request.uri`, full_uri), the part after a `*` or `?` can be query."""
+    pattern = extract_path_pattern_single(leaf)
+    if leaf.get("field") not in _FULL_URL_FIELDS:
+        return pattern
+    m = re.search(r"[*?]", pattern)
+    if not m:
+        return pattern
+    return pattern[:m.start()] + ("*" if m[0] == "*" else "")
 
 
 def _extract_path_from_result(result, cond, expr):
-    """Extract path pattern from a rule result's condition."""
+    """The path pattern of a viewer op: it covers every request the condition can match."""
     c = result.get("condition") or cond
     if c is None:
         return "*"
@@ -2375,11 +2410,11 @@ def _extract_path_from_result(result, cond, expr):
         if c.get("logic") == "or":
             return "*"
         for p in c.get("parts", []):
-            pp = extract_path_pattern_single(p)
+            pp = _path_superset(p)
             if pp and pp != "*":
                 return pp
         return "*"
-    return extract_path_pattern_single(c)
+    return _path_superset(c)
 
 
 def _scope_leaf_is_case_insensitive_pattern(cond):
@@ -2457,18 +2492,15 @@ def _ttl_owned_segments(result, family):
     return segs
 
 
-def _record_cache_effects(ir, scope, result, domain_config, origin_content,
-                          source_kind="rule", source_id=None):
+def _record_cache_effects(ir, scope, result, source_kind="rule", source_id=None):
     """Record a cache rule's NATIVE effects (edge TTL, cache-key) as ordered
-    effects at `scope`, and emit its browser_ttl (a viewer-response op) directly.
+    effects at `scope`.
     `source_kind`/`source_id` are the INTERNAL provenance forwarded to every native
     effect (so an id-less cache rule's effects still resolve to its {rule_type}#index
     unit — never rebuilt from the display cf_source_rule).
 
-    Bypass is NOT handled here — _place_result intercepts every bypass cache rule
-    (unconditional → caching_disabled effect; conditional → cache_bypass op), so
-    only TTL / cache-key / browser_ttl reach here.
-    """
+    The `cache` setting is NOT handled here: _place_cache_setting turns it into a
+    cache_bypass / cache_eligible op."""
     params = result.get("params", {})
 
     # A cache rule has SEVERAL independent settings; each native effect owns ONLY the EXACT
@@ -2491,13 +2523,9 @@ def _record_cache_effects(ir, scope, result, domain_config, origin_content,
         _record_native_effect(ir, scope, "ttl_respect_origin", {}, result,
                               source_kind, source_id, owned_key_segments=[["edge_ttl", "mode"]])
 
-    # cache=true is a RESET of a prior cache=false at the same scope. bypass=True is
-    # intercepted earlier (caching_disabled effect / cache_bypass op); an explicit
-    # bypass=False here re-enables caching so a later cache=true beats an earlier
-    # cache=false (reviewer F2 — was silently stuck disabled).
-    if params.get("bypass") is False:
-        _record_native_effect(ir, scope, "caching_enabled", {}, result,
-                              source_kind, source_id, owned_key_segments=[["cache"]])
+    elif params.get("edge_ttl_bypass_by_default"):
+        _record_native_effect(ir, scope, "ttl_respect_origin", {"default": 0}, result,
+                              source_kind, source_id, owned_key_segments=[["edge_ttl", "mode"]])
 
     # cache_key is TWO independent slots (per _apply_native_effect): the query-string
     # selector and the header list. Each owns ONLY the EXACT leaf it consumed — NOT the
@@ -2513,11 +2541,17 @@ def _record_cache_effects(ir, scope, result, domain_config, origin_content,
                               source_id,
                               owned_key_segments=[["cache_key", "custom_key", "query_string"]
                                                   + params.get("cache_key_qs_consumed", [])])
-    if "cache_key_headers" in params:
-        _record_native_effect(ir, scope, "cache_key", {"headers": params["cache_key_headers"]},
+    if "cache_key_owned" in params:
+        _record_native_effect(ir, scope, "cache_key", {"headers": params["cache_key_headers"],
+                                                       "cookies": params["cache_key_cookies"]},
                               result, source_kind, source_id,
-                              owned_key_segments=[["cache_key", "custom_key", "header", "include"]])
+                              owned_key_segments=params["cache_key_owned"])
 
+
+def _record_browser_ttl(ir, scope, result, domain_config, origin_content, source_kind, source_id):
+    """Emit a cache rule's browser_ttl as one viewer-response op on the behavior of `scope`.
+    The op carries the whole condition, so it needs no native scope."""
+    params = result.get("params", {})
     # browser_ttl (override_origin): Cloudflare forces the max-age in the
     # Cache-Control header sent to the VIEWER, independent of the edge TTL. A
     # viewer-response CFF replicates it for NORMAL (origin <400) responses — but that
@@ -2528,42 +2562,36 @@ def _record_cache_effects(ir, scope, result, domain_config, origin_content,
     if "browser_ttl_override" in params:
         beh = find_or_create_behavior(ir, scope, domain_config, origin_content)
         max_age = params["browser_ttl_override"]
-        already = any(
-            op.get("cf_source_rule") == result.get("cf_source_rule")
-            and op.get("params", {}).get("name") == "cache-control"
-            for op in beh["viewer_response_ops"]
-        )
-        if not already:
-            _append_viewer_op(
-                beh, "response",
-                type="set_response_header",
-                cf_source_rule=result.get("cf_source_rule", ""),
-                description=f"{result.get('description', '')}: browser_ttl override",
-                condition=result.get("condition"),
-                raw_expression=result.get("raw_expression"),
-                # LOWER the static Cache-Control value ONCE (round-27) — a fixed max-age literal.
-                params={"name": "cache-control",
-                        "value_lowered": lower_literal_value(f"max-age={max_age}", "response_header")},
-                # Same single scope authority — a case-insensitive wildcard scope
-                # must attach the browser_ttl CFF to all behaviors, not just `scope`.
-                scope_pattern=_compute_scope_pattern(result.get("condition")),
-                seq=ir.get("_seq", 0),
-                # browser_ttl is a cache-rule leaf → owns just /browser_ttl (the rest of
-                # the cache rule converts to native effects). source_id is the internal
-                # unit id threaded from _place_result → _record_cache_effects. EXPLICIT
-                # LOSSY status (the known viewer-response-CFF error-coverage gap below) —
-                # this is decision metadata on the op, NOT inferred from "has artifact";
-                # the coordinator will read it when the browser_ttl viewer-op channel is
-                # wired (not this turn). Kept in sync with the _mark_result_lossy reason.
-                source_kind=source_kind, source_id=source_id,
-                # PRECISE leaves — mode (+ default WHEN PRESENT; an override with no default
-                # falls back to 0 and has no /browser_ttl/default leaf). NOT the whole
-                # browser_ttl subtree (would swallow an unknown sibling AND collide with the
-                # cache leaf-accounting's NC). Mirrors edge_ttl via _ttl_owned_segments.
-                owned_key_segments=_ttl_owned_segments(result, "browser_ttl"),
-                outcome_status=OUTCOME_LOSSY,
-                outcome_reason=_BROWSER_TTL_LOSSY_REASON)
-            _mark_result_lossy(ir, result, _BROWSER_TTL_LOSSY_REASON)
+        _append_viewer_op(
+            beh, "response",
+            type="set_response_header",
+            cf_source_rule=result.get("cf_source_rule", ""),
+            description=f"{result.get('description', '')}: browser_ttl override",
+            condition=result.get("condition"),
+            raw_expression=result.get("raw_expression"),
+            # LOWER the static Cache-Control value ONCE (round-27) — a fixed max-age literal.
+            params={"name": "cache-control",
+                    "value_lowered": lower_literal_value(f"max-age={max_age}", "response_header")},
+            # Same single scope authority — a case-insensitive wildcard scope
+            # must attach the browser_ttl CFF to all behaviors, not just `scope`.
+            scope_pattern=_compute_scope_pattern(result.get("condition")),
+            seq=ir.get("_seq", 0),
+            # browser_ttl is a cache-rule leaf → owns just /browser_ttl (the rest of
+            # the cache rule converts to native effects). source_id is the internal
+            # unit id threaded from _place_result → _record_cache_effects. EXPLICIT
+            # LOSSY status (the known viewer-response-CFF error-coverage gap below) —
+            # this is decision metadata on the op, NOT inferred from "has artifact";
+            # the coordinator will read it when the browser_ttl viewer-op channel is
+            # wired (not this turn). Kept in sync with the _mark_result_lossy reason.
+            source_kind=source_kind, source_id=source_id,
+            # PRECISE leaves — mode (+ default WHEN PRESENT; an override with no default
+            # falls back to 0 and has no /browser_ttl/default leaf). NOT the whole
+            # browser_ttl subtree (would swallow an unknown sibling AND collide with the
+            # cache leaf-accounting's NC). Mirrors edge_ttl via _ttl_owned_segments.
+            owned_key_segments=_ttl_owned_segments(result, "browser_ttl"),
+            outcome_status=OUTCOME_LOSSY,
+            outcome_reason=_BROWSER_TTL_LOSSY_REASON)
+        _mark_result_lossy(ir, result, _BROWSER_TTL_LOSSY_REASON)
     elif params.get("browser_ttl_respect_origin"):
         # A browser_ttl RESET back to the origin's Cache-Control. We can't faithfully
         # restore it: a viewer-response CFF would have to know the origin's original
@@ -2579,32 +2607,34 @@ def _record_cache_effects(ir, scope, result, domain_config, origin_content,
                        "browser cache policy at the origin instead."),
         })
 
+
+def _report_unmapped_cache_leaves(ir, result):
+    """Report every configured setting of a cache rule that has no CloudFront mapping."""
     # EVERY-CONFIGURED-SETTING accounted, at LEAF granularity (round-10 #2). The
     # processor recorded every action_parameter LEAF path in `_configured`; a
     # top-level inventory would treat the whole cache_key/edge_ttl subtree as mapped
     # and hide a nested leaf the converter never consumed (cache_key.custom_key.
-    # cookie.include, edge_ttl.mode=bypass_by_default). A leaf is accounted iff its
+    # host.resolved). A leaf is accounted iff its
     # path starts with a prefix we ACTUALLY apply; anything else → non-convertible
     # with the exact leaf path, so a partially-dropped setting can't hide behind the
     # rule's other converted settings.
     # Each handled entry is (segments, required_value, subtree): match a `_configured` leaf
     # BY SEGMENT, never string prefix (`edge_ttl.default` must NOT swallow a hypothetical
     # `edge_ttl.default_extra`, and a consumed `include.all` must NOT swallow `include.all_extra`
-    # — round-11 finding 2). required_value pins a mode discriminator (only override/respect_origin
-    # are converted; `edge_ttl.mode=bypass_by_default` stays NC). subtree=True matches the leaf
-    # AND its descendants (status_code_ttl is a list/subtree reported NC elsewhere; header.include
-    # is a list leaf).
+    # — round-11 finding 2). required_value pins a mode discriminator. subtree=True matches the leaf
+    # AND its descendants (status_code_ttl is a list/subtree reported NC elsewhere; the cache
+    # key parts are lists).
     _handled = [
         (("cache",), None, False),
         (("edge_ttl", "mode"), "override_origin", False),
         (("edge_ttl", "mode"), "respect_origin", False),
+        (("edge_ttl", "mode"), "bypass_by_default", False),
         (("edge_ttl", "default"), None, False),
         (("edge_ttl", "status_code_ttl"), None, True),   # already reported nc
         (("browser_ttl", "mode"), "override_origin", False),
         (("browser_ttl", "mode"), "respect_origin", False),
         (("browser_ttl", "default"), None, False),
-        (("cache_key", "custom_key", "header", "include"), None, True),
-    ]
+    ] + [(tuple(segs), None, True) for segs in result.get("params", {}).get("cache_key_owned", [])]
     # query_string: mark ONLY the EXACT segment path the selector consumed as handled (as a
     # subtree, so the object-form scalar leaf under it counts) — NOT the whole query_string
     # subtree, so an unknown object-form sibling (query_string.include.future) still surfaces
@@ -2632,27 +2662,57 @@ def _record_cache_effects(ir, scope, result, domain_config, origin_content,
         })
 
 
+def _bulk_item_applies(item, hostname, own_records=()):
+    rd = item.get("redirect", {})
+    host = parse_bulk_source(rd.get("source_url"))[1]
+    tests = [{"field": "host", "op": "wildcard", "value": host}]
+    if rd.get("include_subdomains"):
+        tests.append({"field": "host", "op": "ends_with", "value": f".{host}"})
+    return bool(host) and any(fold_host(t, hostname, own_records) is not False for t in tests)
+
+
+def _rules_without_domain(all_rules, bulk_redirects, hostnames, own_records=()):
+    """Enabled rules that apply to none of the converted domains, for the report."""
+    found = []
+    for rule_type, rules in all_rules.items():
+        for rule in rules:
+            if not rule.get("enabled", True):
+                continue
+            cond, raw = parse_expression(rule.get("expression", "true"))
+            hosts = extract_host_filter(cond, raw)
+            if not any(rule_applies_to_domain(hosts, h, own_records=own_records) for h in hostnames):
+                found.append({"type": rule_type.replace("_", " "),
+                              "rule": rule.get("description") or rule.get("id", ""),
+                              "expression": rule.get("expression", "")})
+    for name, items in bulk_redirects.items():
+        for item in items:
+            if not any(_bulk_item_applies(item, h, own_records) for h in hostnames):
+                found.append({"type": "bulk redirect", "rule": f"List {name}",
+                              "expression": item.get("redirect", {}).get("source_url", "")})
+    return found
+
+
 def _process_bulk_redirects(ir, hostname, apex, bulk_redirects, domain_config, origin_content):
     """Process bulk redirect items that match this domain."""
+    own_records = domain_config.get("own_records", ())
     kvs_entries = []
     owner_refs = []   # one per matching item — the shared CFF op is a MULTI-UNIT aggregate
+    for problem in domain_config.get("bulk_problems", []):
+        if problem["list"] is None:
+            if any(_bulk_item_applies(i, hostname, own_records) for items in bulk_redirects.values() for i in items):
+                ir["metadata"]["conversion_warnings"].append(problem["reason"])
+        elif any(_bulk_item_applies(i, hostname, own_records) for i in problem["items"]):
+            ir["cache_behaviors"][0]["non_convertible"].append({
+                "cf_source_rule": "bulk_redirects",
+                "description": f"Bulk redirect list {problem['list']}", "reason": problem["reason"]})
     for list_name, items in bulk_redirects.items():
         for _idx, item in enumerate(items):
             rd = item.get("redirect", {})
             source = rd.get("source_url", "")
             include_subdomains = rd.get("include_subdomains", False)
 
-            # Check if this redirect applies to this domain
-            # source_url format: "hostname/path" (no scheme)
-            source_host = source.split("/")[0] if "/" in source else source
-            applies = False
-            if source_host == hostname:
-                applies = True
-            elif include_subdomains and (
-                hostname.endswith("." + source_host) or hostname == source_host
-            ):
-                applies = True
-
+            applies = _bulk_item_applies(item, hostname, own_records)
+            scheme, source_host, source_path = parse_bulk_source(source)
             if applies:
                 # VALUE-INDEPENDENT source id via the uniform registrar: the item's own
                 # id, else a stable list_name#index fallback — NOT the source_url (editing
@@ -2666,13 +2726,30 @@ def _process_bulk_redirects(ir, hostname, apex, bulk_redirects, domain_config, o
                 ir.setdefault("_inventory", []).extend(
                     _inventory_keys_for("bulk_redirect", item_id, rd))
 
+                reason = None
+                if rd.get("subpath_matching"):
+                    reason = "`subpath_matching` (redirect all paths below the source URL) isn't converted."
+                elif scheme == "http":
+                    reason = ("The source URL is http:// only. CloudFront redirects http:// to https:// "
+                              "before a function can run, so the redirect would never match.")
+                elif "?" in source_path:
+                    reason = "The source URL has a query string."
+                if reason:
+                    claim_non_convertible(
+                        ir, "bulk_redirect", item_id, reason=reason,
+                        description=f"Bulk redirect {source} (list {list_name})",
+                        legacy_cf_source_rule="bulk_redirects")
+                    continue
+
                 # The CFF op reads ONLY these five fields; the shared op OWNS only those
                 # (present ones), NOT the whole item — else an unknown leaf (e.g. a future
                 # future_option.mode) would be falsely reported converted. Unknown leaves
                 # are NC-claimed separately below. owned_key_segments hints are validated
                 # against the inventory by the resolver, so only PRESENT supported fields.
                 supported = ("source_url", "target_url", "status_code",
-                             "preserve_query_string", "include_subdomains")
+                             "preserve_query_string", "include_subdomains",
+                             # only have a meaning together with subpath_matching: true
+                             "subpath_matching", "preserve_path_suffix")
                 owned_segs = [[f] for f in supported if f in rd]
                 # Any leaf NOT under a supported field is non-convertible. Compare against
                 # the item's actual inventory pointers (json-pointer scheme) so the split
@@ -2702,7 +2779,7 @@ def _process_bulk_redirects(ir, hostname, apex, bulk_redirects, domain_config, o
                     "owned_key_segments": owned_segs,   # ONLY the supported, present fields
                     "outcome_status": OUTCOME_EXACT, "outcome_reason": None})
                 kvs_entries.append({
-                    "source_url": source,
+                    "source_url": source_host + source_path,
                     "target_url": rd.get("target_url", ""),
                     "status_code": rd.get("status_code", 301),
                     "preserve_query_string": rd.get("preserve_query_string", False),
@@ -2737,9 +2814,10 @@ def _process_bulk_redirects(ir, hostname, apex, bulk_redirects, domain_config, o
             item_ref = {"source_kind": "bulk_redirect", "source_id": entry["item_id"],
                         "owned_key_segments": entry["owned_segs"],
                         "outcome_status": OUTCOME_EXACT, "outcome_reason": None}
-            _append_kvs_entry(ir, f"redirect:{src}", value, [item_ref])
-            if entry["include_subdomains"]:
-                _append_kvs_entry(ir, f"redirect:.{src}", value, [item_ref])
+            for key in [f"redirect:{src}"] + ([f"redirect:.{src}"] if entry["include_subdomains"] else []):
+                # Two items for the same URL: the first one wins.
+                known = ir.setdefault("_kvs_index", {}).get(key)
+                _append_kvs_entry(ir, key, known["value"] if known else value, [item_ref])
         # Add bulk_redirect op after redirect/rewrite/origin ops (Cloudflare execution order)
         default_beh = ir["cache_behaviors"][0]
         # Find insertion point: after last redirect/rewrite/origin_override op
@@ -2795,8 +2873,7 @@ def _process_managed_transforms(ir, managed_transforms, default_beh):
             # LOWER the viewer-IP value as a DYNAMIC intrinsic (round-27), NOT a `$viewer_ip`
             # string sentinel. `to_string(ip.src)` is the documented Cloudflare-legal way to
             # stringify the client IP; it goes through the SAME contract gate as any dynamic
-            # value and the generator renders it to String(event.viewer.ip) (CFF) /
-            # String(request.clientIp) (Lambda). A dynamic header value carries
+            # value and the generator renders it to String(event.viewer.ip). A dynamic header value carries
             # empty_behavior=delete_header (the slot invariant; the IP is never empty so the
             # delete-on-empty guard never fires — same as any dynamic header). A reason string
             # here means the parser regressed on a hardcoded-good expression — fail loud.
@@ -2830,17 +2907,15 @@ def _process_managed_transforms(ir, managed_transforms, default_beh):
             # for the same header still wins on replay order).
             src = {"cf_source_rule": "managed_transform_security_headers",
                    "description": "Managed Transform: security headers"}
-            # Both effects share the one /$action unit — the "managed transform /$action
-            # owns all effects it generates" aggregation. source_id = the registered unit.
-            mt_id = unit_of[id(h)]
-            _record_native_effect(ir, "*", "rhp_security",
-                                  {"name": "X-Content-Type-Options", "value": "nosniff",
-                                   "operation": "add", "_managed": True}, src,
-                                  source_kind="managed_transform", source_id=mt_id)
-            _record_native_effect(ir, "*", "rhp_security",
-                                  {"name": "X-Frame-Options", "value": "SAMEORIGIN",
-                                   "operation": "add", "_managed": True}, src,
-                                  source_kind="managed_transform", source_id=mt_id)
+            # All effects share the one /$action unit: the managed transform owns what it generates.
+            for name, value in (("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "SAMEORIGIN"),
+                                ("X-XSS-Protection", "1; mode=block"), ("Referrer-Policy", "same-origin")):
+                _record_native_effect(ir, "*", "rhp_security",
+                                      {"name": name, "value": value, "operation": "add", "_managed": True},
+                                      src, source_kind="managed_transform", source_id=unit_of[id(h)])
+            ir["metadata"]["conversion_warnings"].append(
+                "Cloudflare's managed security headers include `Expect-CT`. It was not converted, because "
+                "browsers no longer use it.")
 
     # Every OTHER enabled managed transform (e.g. add_visitor_location_headers) is inventoried above
     # but has NO CloudFront-equivalent managed transform — mark it NON_CONVERTIBLE (claim + report) so
@@ -2856,6 +2931,183 @@ def _process_managed_transforms(ir, managed_transforms, default_beh):
                         "managed transform; apply the equivalent request/response header logic "
                         "explicitly if needed"),
                 description=f"Managed Transform: {h.get('id')}")
+
+
+# ── Cache eligibility ─────────────────────────────────────────────────────────
+# Whether a response may be cached depends on the request (file extension, Authorization, the
+# conditions of the Cache Rules). CloudFront can't skip its cache per request, so the
+# viewer-request function forces a miss with a random header that is part of the cache key. A
+# behavior whose requests all have the same answer doesn't need that function.
+
+_FULL_URL_FIELDS = ("uri", "full_uri")
+
+
+def _query_can_match(leaf, pattern):
+    """True if a leaf on the path AND query (`http.request.uri`, full_uri) isn't equal to the
+    path pattern: `eq "/a"` excludes /a?x=1, and the end of `/a/*.jpg` can match in the query.
+    `/a*` is the same with and without the query."""
+    if leaf.get("field") not in _FULL_URL_FIELDS:
+        return False
+    return "*" not in pattern or pattern.index("*") != len(pattern) - 1
+
+
+def _cache_patterns(condition):
+    """(patterns, exact) for a cache condition. Every request whose path matches one of
+    `patterns` satisfies the condition; `exact` means no other request does."""
+    if cond_is_always(condition):
+        return ["*"], True
+    if _condition_is_pure_extension(condition):
+        # Cloudflare compares the lower-cased extension: /A.JPG matches, but not `*.jpg`.
+        return [f"*.{e}" for e in _extract_extensions_from_condition(condition)], False
+    if condition.get("logic") == "or":
+        found = [_cache_patterns(p) for p in condition.get("parts", [])]
+        return [p for pats, _ in found for p in pats], all(exact for _, exact in found)
+    if not _cache_cond_is_single_path(condition):
+        return [], False
+    pattern = extract_path_pattern_single(condition)
+    if _query_can_match(condition, pattern):
+        return [], False
+    return [pattern], not _pattern_case_insensitive_letters(condition, pattern)
+
+
+def _native_cache_scopes(condition):
+    """The path patterns that carry a cache rule's native settings (TTL, cache key), or None when
+    the condition isn't a path, a list of paths or a list of extensions."""
+    if condition is None:
+        return ["*"]
+    if _condition_is_pure_extension(condition):
+        exts = _extract_extensions_from_condition(condition)
+        return [f"*.{e}" for e in exts] or None
+    parts = condition.get("parts", []) if condition.get("logic") == "or" else [condition]
+    if not parts or not all(_cache_cond_is_single_path(p) for p in parts):
+        return None
+    return [extract_path_pattern_single(p) for p in parts]
+
+
+def _place_cache_setting(ir, result, domain_config, origin_content, cond, expr,
+                         source_kind, source_id):
+    """Place one Cache Rule: `cache` as a viewer-request op, TTL and cache key as native effects,
+    browser TTL as a viewer-response op."""
+    params = result["params"]
+    if "status_code_ttl" in params:
+        # No CloudFront equivalent. Record it once, before the rule fans out to behaviors.
+        _mark_status_code_ttl_non_convertible(ir, result, source_kind, source_id)
+        params.pop("status_code_ttl")
+    condition = result.get("condition") or cond
+    if result.get("raw_expression") and not result.get("condition"):
+        # Unparseable: applying it to all requests would be too broad.
+        _mark_cache_non_convertible(ir, result, expr, source_kind, source_id)
+        return
+
+    owned = [["cache"]]
+    needs_path = any(k.startswith(("edge_ttl", "cache_key")) for k in params)
+    scopes = _native_cache_scopes(condition)
+    if (scopes is None and "bypass" in params and params.get("edge_ttl_respect_origin")
+            and not any(k.startswith("cache_key") for k in params)
+            and not any(e["kind"] == "ttl_override" for e in ir["_native_effects"])):
+        # "Use the origin's Cache-Control" is already the default, so it needs no path.
+        needs_path = False
+        owned.append(["edge_ttl", "mode"])
+    if needs_path and scopes is None and params.get("bypass") is not True:
+        # A rule that makes responses cacheable must not lose its TTL or cache key, so the whole
+        # rule stays out. A bypass is safe without them.
+        _mark_cache_non_convertible(ir, result, expr, source_kind, source_id)
+        return
+
+    if "bypass" in params:
+        patterns, exact = _cache_patterns(condition)
+        path = _extract_path_from_result(result, cond, expr)
+        op = _append_viewer_op(
+            find_or_create_behavior(ir, path, domain_config, origin_content), "request",
+            type="cache_bypass" if params["bypass"] else "cache_eligible",
+            cf_source_rule=result.get("cf_source_rule", ""),
+            description=result.get("description", ""),
+            condition=condition, raw_expression=None, params={},
+            scope_pattern=_compute_scope_pattern(condition), seq=ir.get("_seq", 0),
+            source_kind=source_kind, source_id=source_id, owned_key_segments=owned,
+            outcome_status=OUTCOME_EXACT)
+        op["_cache_patterns"], op["_cache_exact"] = patterns, exact
+        _collect_kvs_ip_entries(ir, op.get("condition"), _op_owner_ref(op))
+        if not _condition_is_pure_extension(condition):
+            # A path of its own needs no function, so give it its own behavior.
+            for p in patterns:
+                find_or_create_behavior(ir, p, domain_config, origin_content)
+
+    if needs_path:
+        if scopes is None:
+            _mark_cache_non_convertible(ir, result, expr, source_kind, source_id)
+        for path in scopes or []:
+            _record_cache_effects(ir, path, result, source_kind, source_id)
+        if scopes and result.get("warning"):
+            ir["metadata"]["conversion_warnings"].append(result["warning"])
+        if scopes and len(scopes) == 1:
+            _warn_case_insensitive_native(ir, condition, scopes[0], result)
+    _record_browser_ttl(ir, _compute_scope_pattern(condition), result, domain_config,
+                        origin_content, source_kind, source_id)
+    _report_unmapped_cache_leaves(ir, result)
+
+
+def _decide_caching_per_behavior(ir):
+    """Work out for each behavior whether its requests are cacheable, by going through the Cache
+    Rules in order (last match wins). Sets on the behavior:
+      - cache_policy.caching_disabled: a rule bypasses the cache for all of its requests;
+      - cache_decision: None (all requests have the same answer), "always" (the function must
+        decide, because of a rule), or "default_caching" (the function is there only for
+        Cloudflare's default extension list, so the user may switch it off)."""
+    ops = sorted((op for beh in ir["cache_behaviors"] for op in beh["viewer_request_ops"]
+                  if op["type"] in ("cache_bypass", "cache_eligible")), key=lambda o: o["seq"])
+    others = [op for beh in ir["cache_behaviors"] for op in beh["viewer_request_ops"]
+              if op["type"] not in ("cache_bypass", "cache_eligible")]
+    rewrites = [op for op in others if op["type"] == "rewrite" and op["params"].get("path_lowered")]
+    for beh in ir["cache_behaviors"]:
+        bp, policy = beh["path_pattern"], beh["cache_policy"]
+        # Cache Rules see the path from after a rewrite, so the path pattern doesn't answer them.
+        rewritten = any(op_runs_on_behavior(op["scope_pattern"], bp) for op in rewrites)
+        state, by_rule, eligible = None, False, False
+        for op in ops:
+            value = op["type"] == "cache_eligible"
+            if any(pattern_contains(p, bp) for p in op["_cache_patterns"]):
+                state, by_rule = value, False
+            elif state is not value and _cache_op_touches(op, bp):
+                # Extensions that are cacheable by rule only add to the default list.
+                if not (state is None and value and _condition_is_pure_extension(op["condition"])):
+                    by_rule = True
+                state = None
+            elif not rewritten:
+                continue
+            eligible = eligible or value
+        if rewritten and ops and "*" not in ops[-1]["_cache_patterns"]:
+            state, by_rule = None, True
+        if policy["ttl"]["max"] == 0:
+            state = False                    # an edge TTL of 0: nothing is cached
+        policy["caching_disabled"] = state is False
+        if state is not None:
+            decision = None
+        elif by_rule or policy["ttl"]["min"] > 0 or any(
+                op_runs_on_behavior(op["scope_pattern"], bp) for op in others):
+            # A fixed edge TTL would also cache HTML; and with other rules in the function,
+            # leaving out the cache decision saves nothing.
+            decision = "always"
+        else:
+            decision = "default_caching"
+        beh["cache_decision"] = decision
+        if eligible and state is not False:
+            # `cache: true` also makes requests with an Authorization header cacheable. Cloudflare then
+            # looks at the response, which a function can't do. So each value gets its own copy.
+            key = policy["cache_key"]
+            key["headers"] = key["headers"] + (
+                [] if "authorization" in [h.lower() for h in key["headers"]] else ["Authorization"])
+        if decision:
+            policy["cache_key"]["headers"] = policy["cache_key"]["headers"] + [CACHE_BYPASS_HEADER]
+
+
+def _cache_op_touches(op, bp):
+    """True if some, but not all, requests of behavior `bp` can match this cache op."""
+    if op["_cache_exact"]:
+        return any(op_runs_on_behavior(p, bp) for p in op["_cache_patterns"])
+    if _condition_is_pure_extension(op["condition"]):
+        return any(patterns_overlap(p.lower(), bp.lower()) for p in op["_cache_patterns"])
+    return op_runs_on_behavior(op["scope_pattern"], bp)
 
 
 def _mark_cache_non_convertible(ir, result, expr=None, source_kind="rule", source_id=None):
@@ -2942,11 +3194,9 @@ def _extract_extensions_from_condition(condition):
     return []
 
 
-def _cache_cond_is_single_path(condition, vpp=None):
+def _cache_cond_is_single_path(condition):
     """True if a cache-rule condition can be represented by ONE specific
     CloudFront path pattern (so applying the setting to one behavior is faithful).
-    `vpp` is the resolved viewer_protocol_policy for the scope (used only for the
-    full_uri https-scheme check — see below); None = assume redirect-to-https.
 
     Unconditional (→ default `*` behavior) is fine. Otherwise the leaf must
     actually yield a SPECIFIC path pattern — verified by asking
@@ -2971,30 +3221,10 @@ def _cache_cond_is_single_path(condition, vpp=None):
     # A CloudFront path pattern matches ONLY the URI path — never the query string.
     # A full_uri that pins a query (`?`) can't be reduced to a path pattern (the `?`
     # would be a literal/path wildcard char, silently mis-matching), so reject it.
-    # SCHEME (confirmed vs AWS docs by dual subagents): CloudFront selects the cache
-    # behavior FIRST, then applies THAT behavior's ViewerProtocolPolicy. Scheme is
-    # never a routing/matching key (no PathPattern or behavior setting keys off
-    # http-vs-https) — it's only enforced by the VPP. So under redirect-to-https/
-    # https-only, an http viewer request to a matched behavior gets a 301/redirect
-    # instead of being served, i.e. every request the behavior actually SERVES is
-    # https. Thus an `https://`-pinned full_uri reduces faithfully to a path pattern
-    # (scheme already guaranteed — redundant), while an `http://`-pinned rule matches
-    # ~no served traffic → a path pattern can't express it. (Caveat: under allow-all
-    # VPP both schemes are served and a behavior can't distinguish them, so an https
-    # rule mapped to path-only would widen to http — handled below.)
+    # SCHEME: viewers are always redirected to https, so an `https://` pattern is just its path and
+    # an `http://` pattern matches nothing that a behavior serves.
     if condition.get("field") == "full_uri":
-        scheme = condition.get("scheme")
-        # http-only is never a CloudFront path (scheme isn't a routing key; under
-        # redirect-to-https http gets the redirect, not the behavior's content).
-        if scheme == "http":
-            return False
-        # https-only is faithful ONLY when the effective VPP redirects/forces https
-        # (then all served traffic is https — scheme redundant). Under allow-all,
-        # http is served too, so dropping the scheme to a path would WIDEN the rule
-        # to http traffic (reviewer F5). `vpp` is the resolved viewer_protocol_policy
-        # for this scope; None means "not yet known" → assume the default
-        # redirect-to-https (safe/common) rather than reject.
-        if scheme == "https" and vpp == "allow-all":
+        if condition.get("scheme") == "http":
             return False
         if "?" in (condition.get("path_pattern") or ""):
             return False
@@ -3016,25 +3246,7 @@ def _pattern_case_insensitive_letters(condition, pattern):
     return any(c.isalpha() for c in pattern or "")
 
 
-def _is_pure_host_routing(condition):
-    """True if `condition` is ENTIRELY host-routing leaves the router consumed —
-    including an OR of them (`host eq a or host eq b`), which _strip_host_condition
-    deliberately leaves intact (the classifier already routed it). After routing,
-    such a condition is unconditional on each distribution it reached, so a native
-    mechanism can honor it globally on that distribution. A full_uri leaf is NOT
-    pure host-routing (its path part still matters). Fixes the pure-host-OR
-    false-negative."""
-    if condition is None or condition.get("always"):
-        return True
-    if "logic" in condition:
-        if condition["logic"] == "not":
-            return _is_pure_host_routing(condition.get("item"))
-        parts = condition.get("parts", [])
-        return bool(parts) and all(_is_pure_host_routing(p) for p in parts)
-    return host_leaf_is_routing(condition)
-
-
-def native_placement(condition, vpp=None):
+def native_placement(condition):
     """The placement decision for a rule mapped to a NATIVE CloudFront mechanism
     (distribution setting / cache-behavior setting / response-headers policy /
     compression / cloud-connector origin) — mechanisms that can only be scoped by
@@ -3049,11 +3261,10 @@ def native_placement(condition, vpp=None):
     Returns (path, None) when placeable — `path` is the pattern to attach to
     (`*` for unconditional / pure-host-routing) — or (None, reason) when the
     condition can't be represented, so the caller marks it non-convertible.
-    `condition` must already be host-stripped (the caller strips before placing).
-    `vpp` is the resolved viewer_protocol_policy (for the full_uri https check)."""
-    if _is_pure_host_routing(condition):
+    `condition` must already be host-stripped (the caller strips before placing)."""
+    if cond_is_always(condition):
         return "*", None
-    if _cache_cond_is_single_path(condition, vpp):
+    if _cache_cond_is_single_path(condition):
         return extract_path_pattern_single(condition), None
     return None, ("condition cannot be scoped to a single CloudFront path pattern "
                   "(a native cache/behavior/header/compression/origin setting can't "
@@ -3154,7 +3365,7 @@ def main():
 
     # Load account-level data
     ip_lists = load_ip_lists(config_path)
-    bulk_redirects = load_bulk_redirect_items(config_path)
+    bulk_redirects, bulk_problems = load_bulk_redirects(config_path)
     managed_transforms = load_managed_transforms(zone_dir)
 
     # Ignored-feature scan (Block 3): ONE observational pass over the zone backup for active
@@ -3162,6 +3373,12 @@ def main():
     # identical across this zone's domains) → finalize aggregates + de-dups by feature across domains
     # and, in a multi-zone run, across zones. Never raises; does NOT feed the ledger or completeness.
     ignored_features = scan_ignored_features(zone_dir)
+    own_records = sorted({r.get("name", "") for r in load_json_file(os.path.join(zone_dir, "DNS.txt")) or []
+                          if r.get("type") in ("A", "AAAA", "CNAME")})
+    zone_ssl = _zone_setting(zone_dir, "SSL.txt")
+    cache_level = _zone_setting(zone_dir, "Cache-Level.txt")
+    without_domain = _rules_without_domain(
+        all_rules, bulk_redirects, [d["hostname"] for d in domain_scope.get("domains", [])], own_records)
 
     # Process each domain
     acc_dir = os.path.join(output_dir, "ir", "accumulator")
@@ -3171,12 +3388,21 @@ def main():
     failed = []
     for domain_config in domains:
         hostname = domain_config["hostname"]
+        domain_config.update(zone_ssl=zone_ssl, own_records=own_records, bulk_problems=bulk_problems)
         try:
             ir = process_domain(
                 hostname, domain_config, all_rules, ip_lists,
                 bulk_redirects, managed_transforms,
             )
             ir["metadata"]["ignored_features"] = ignored_features
+            ir["metadata"]["rules_without_domain"] = without_domain
+            if cache_level in ("basic", "simplified"):
+                ir["metadata"]["conversion_warnings"].append(
+                    f"The zone's caching level is `{cache_level}`, which "
+                    + ("doesn't cache URLs with a query string. " if cache_level == "basic"
+                       else "ignores the query string. ")
+                    + "CloudFront keeps a separate copy per query string instead, the same as Cloudflare's "
+                    "Standard level. Visitors never get a wrong file, but more requests can reach the origin.")
             out_path = os.path.join(acc_dir, f"{hostname}.json")
             with open(out_path, "w") as f:
                 json.dump(ir, f, indent=2, ensure_ascii=False)

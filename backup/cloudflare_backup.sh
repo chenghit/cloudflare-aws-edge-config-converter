@@ -257,8 +257,10 @@ backup_zone() {
         "Cache-Reserve.txt:cache/cache_reserve"
         "Argo-Smart-Routing.txt:argo/smart_routing"
         "Tiered-Cache.txt:argo/tiered_caching"
+        "Cache-Level.txt:settings/cache_level"
         "URL-Normalization.txt:url_normalization"
         "TLS-1-3.txt:settings/tls_1_3"
+        "SSL.txt:settings/ssl"
         "Min-TLS-Version.txt:settings/min_tls_version"
         "Ciphers.txt:settings/ciphers"
         "HTTP3.txt:settings/http3"
@@ -400,10 +402,23 @@ backup_account() {
         done < <(echo "$lists_response" | jq -r '.result[]? | .id + "|" + .kind + "|" + .name')
     fi
 
-    # Bulk Redirect Rules
-    local redirect_rulesets
-    if redirect_rulesets=$(cf_api "https://api.cloudflare.com/client/v4/accounts/$account_id/rulesets?phase=http_request_redirect"); then
-        write_response "$redirect_rulesets" "$folder/Bulk-Redirect-Rules.txt" "Bulk-Redirect-Rules.txt" || true
+    # Bulk Redirect Rules (entry point ruleset: includes the rules and their enabled state).
+    # Without an entry point no list is active. Save that as an empty rule list, so that a
+    # missing file always means "not read".
+    local redirect_ruleset redirect_reason
+    rm -f "$CF_SKIP_FILE"
+    if redirect_ruleset=$(cf_api "https://api.cloudflare.com/client/v4/accounts/$account_id/rulesets/phases/http_request_redirect/entrypoint"); then
+        write_response "$redirect_ruleset" "$folder/Bulk-Redirect-Rules.txt" "Bulk-Redirect-Rules.txt" || true
+    else
+        redirect_reason=$(cat "$CF_SKIP_FILE" 2>/dev/null) || redirect_reason=""
+        if [[ "$redirect_reason" == *"could not find entrypoint ruleset"* ]]; then
+            write_response '{"success":true,"errors":[],"messages":[],"result":{"phase":"http_request_redirect","rules":[]}}' \
+                "$folder/Bulk-Redirect-Rules.txt" "Bulk-Redirect-Rules.txt (no rules)" || true
+        elif [[ -n "$redirect_reason" ]]; then
+            echo "  ⊘ Skipped Bulk-Redirect-Rules.txt ($redirect_reason)"
+        else
+            echo "  ❌ Failed Bulk-Redirect-Rules.txt"
+        fi
     fi
 
     # Load Balancer Pools

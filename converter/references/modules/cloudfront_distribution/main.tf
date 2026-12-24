@@ -55,15 +55,6 @@ resource "aws_cloudfront_distribution" "this" {
         function_arn = function_association.value.function_arn
       }
     }
-
-    dynamic "lambda_function_association" {
-      for_each = var.default_lambda_function_associations
-      content {
-        event_type   = lambda_function_association.value.event_type
-        lambda_arn   = lambda_function_association.value.lambda_arn
-        include_body = lambda_function_association.value.include_body
-      }
-    }
   }
 
   # ── Ordered Cache Behaviors ───────────────────────────────────────────────────
@@ -85,15 +76,6 @@ resource "aws_cloudfront_distribution" "this" {
         content {
           event_type   = function_association.value.event_type
           function_arn = function_association.value.function_arn
-        }
-      }
-
-      dynamic "lambda_function_association" {
-        for_each = ordered_cache_behavior.value.lambda_function_associations
-        content {
-          event_type   = lambda_function_association.value.event_type
-          lambda_arn   = lambda_function_association.value.lambda_arn
-          include_body = lambda_function_association.value.include_body
         }
       }
     }

@@ -106,9 +106,40 @@ def results(cdn):
                ["Unique cache, origin request and response headers policies", s.get("total_policies", "")],
                ["CloudFront Functions after sharing", s.get("cff_total", "")],
                ["CloudFront KeyValueStores after sharing", s.get("kvs_total", "")]])]
-    out += _not_converted(cdn, behaviors) + _lossy(cdn) + _ignored(s) + _warnings(s)
+    out += _default_caching(irs) + _not_converted(cdn, behaviors) + _without_domain(s) + _lossy(cdn) + _ignored(s) + _warnings(s)
     out += _overlaps(behaviors) + _facts(cdn, behaviors) + _resources(cdn)
     return out
+
+
+def _default_caching(irs):
+    hosts = [ir["metadata"]["hostname"] for ir in irs
+             if any(b.get("cache_decision") == "default_caching" for b in ir["cache_behaviors"])]
+    if not hosts:
+        return []
+    return [heading(3, "Check if you need Cloudflare's default caching", "cdn-default-caching"),
+            para("Cloudflare caches files by their extension (`.js`, `.css`, `.jpg` and about 50 others), for two hours if the origin sends no "
+                 "`Cache-Control`. It does not cache HTML or API responses. CloudFront has no such rule, so a CloudFront Function does this "
+                 "check. It runs on each request to the cache behaviors whose caching no Cache Rule decides."),
+            para("A function costs $0.10 per million requests, about $10 for 100 million, on top of the CloudFront request price. If a cache "
+                 "behavior has other rules that need the function, turning the check off saves nothing there."),
+            table(["Your origin", "What to do"], [
+                ["Sends `Cache-Control` for static files, and `no-store` or `private` for pages and API responses that must not be cached",
+                 "You do not need the check. Turn it off."],
+                ["Sends no `Cache-Control` for some of them, or you are not sure", "Leave it on, which is the default."]]),
+            para("To turn it off for a domain, set `cloudflare_default_caching` to `false` in its folder and apply again. CloudFront then "
+                 "follows the origin's `Cache-Control` and keeps nothing that comes without it."),
+            code("echo 'cloudflare_default_caching = false' > caching.auto.tfvars\nterraform apply"),
+            details(f"Show the {len(hosts)} domains with this check", items([Data(h) for h in sorted(hosts)]))]
+
+
+def _without_domain(s):
+    rows = [[r["type"], Data(r["rule"]), Mono(r["expression"])] for r in s.get("rules_without_domain", [])]
+    if not rows:
+        return []
+    return [heading(3, "Rules that apply to none of the converted domains", "cdn-without-domain"),
+            para("These rules are on in Cloudflare, but their host name is not one of the converted domains. Check for a typing error, a deleted "
+                 "DNS record or a record that is not proxied. Nothing was generated for them."),
+            long_table(["Type", "Rule", "Expression or source URL"], rows, "rules")]
 
 
 def _not_converted(cdn, behaviors):
@@ -218,12 +249,15 @@ def _facts(cdn, behaviors):
         "header rules to all responses. A Lambda@Edge origin-response function runs on all origin responses.",
         "Cloudflare and CloudFront use different IP geolocation data. A request near a border can get another country, region or city. "
         "Test rules that depend on location with real addresses.",
-        "CloudFront Functions do not see the request scheme. In CDN rules, `http.request.full_uri` is rebuilt with `https`.",
-        "CloudFront provides only the first-level subdivision of a country. `ip.src.subdivision_2_iso_code` is not converted.",
-        "Cloudflare caches about 70 file extensions for two hours by default. CloudFront has no such default, and this was not converted."])]
-    out.append(details("Add Cloudflare's default caching with Lambda@Edge",
-                       para("Attach this function to the `origin-response` event of the distributions that need it. It sets a two-hour "
-                            "cache time only when the origin sends no `Cache-Control` header."), code(DEFAULT_CACHE_JS)))
+        "CloudFront redirects every `http://` request to `https://` before a rule runs. In CDN rules, `http.request.full_uri` therefore "
+        "always starts with `https://`.",
+        "Cloudflare does not cache a file whose response has a `Set-Cookie` header. CloudFront does, and sends the same cookie to every "
+        "visitor. Do not set cookies on static files, or send `Cache-Control: no-store` with them.",
+        "CloudFront always checks the certificate of an https origin. A self-signed, expired or Cloudflare Origin CA certificate, or one for "
+        "another host name, gives visitors a 502 error. Install a certificate from a public CA before you change DNS.",
+        "Cloudflare caches files with certain extensions for two hours when the origin sends no `Cache-Control`, and does not cache "
+        "anything else. CloudFront has no such rule. The CloudFront Functions reproduce it, except where a Cache Rule already decides.",
+        "CloudFront provides only the first-level subdivision of a country. `ip.src.subdivision_2_iso_code` is not converted."])]
     if any("CIDR" in nc.get("reason", "") for _, b in behaviors for nc in b.get("non_convertible", [])):
         out.append(details("Match CIDR ranges: WAF + Custom Header Pattern",
                            para("CloudFront Functions cannot match CIDR ranges. AWS WAF runs first and can pass the result on:"),
@@ -362,8 +396,8 @@ def troubleshooting():
         ["`terraform init` hangs for minutes", "Turn on the plugin cache and remove `-upgrade`."],
         ["`seed-kvs.py`: signing, NoCredentialProviders or SigV4a error", "Run `pip install 'boto3[crt]'`."],
         ["`seed-kvs.py`: `KVS ARN must be a valid ARN`", "`terraform apply` did not finish. Run it again, then run the script."],
-        ["`ResourceNotFoundException` for Lambda@Edge after `terraform destroy`",
-         "Lambda@Edge replicas take time to disappear. Wait 15 to 30 minutes and apply again."]])]
+        ["CloudFront answers 502 for every request to an https origin",
+         "CloudFront checks the origin's certificate. See the note about origins in the CDN section."]])]
 
 
 BUCKET_POLICY = """{
@@ -377,23 +411,3 @@ BUCKET_POLICY = """{
     "Condition": {"StringEquals": {"AWS:SourceArn": "<DISTRIBUTION_ARN>"}}
   }]
 }"""
-
-DEFAULT_CACHE_JS = """'use strict';
-
-const CACHED_EXTENSIONS = new Set([
-  '7z','avif','bmp','bz2','css','csv','doc','docx','eot','eps','gif','gz','ico',
-  'jar','jpeg','jpg','js','json','mid','midi','mp3','mp4','ogg','otf','pdf',
-  'pict','pls','png','ppt','pptx','ps','rar','svg','svgz','swf','tar','tif',
-  'tiff','ttf','webm','webp','woff','woff2','xls','xlsx','xml','zip','zst',
-  'class','dmg','ejs','exe','flv','gzip','m4v','mov','ogv','pps','ppsx','tgz',
-  'wmv','avi','bin','cab','dat','iso','msi','pkg','qt','rss','tsv','wav',
-]);
-
-exports.handler = (event, context, callback) => {
-  const { request, response } = event.Records[0].cf;
-  const ext = request.uri.includes('.') ? request.uri.split('.').pop().toLowerCase() : '';
-  if (!response.headers['cache-control'] && CACHED_EXTENSIONS.has(ext)) {
-    response.headers['cache-control'] = [{ key: 'Cache-Control', value: 'public, max-age=7200' }];
-  }
-  callback(null, response);
-};"""

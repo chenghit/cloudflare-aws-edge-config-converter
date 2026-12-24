@@ -239,6 +239,19 @@ def patterns_overlap(a, b):
     return go(0, 0)
 
 
+def op_runs_on_behavior(scope, bp):
+    """True if a viewer op whose requests all match `scope` can run for a request that
+    behavior `bp` serves. CloudFront sends each request to the first behavior that matches:
+      - scope contains bp: every request of `bp` is in scope;
+      - bp is strictly broader: requests in scope go to their own, narrower behavior;
+      - otherwise they cross-overlap, and `bp` can serve part of the scope."""
+    if pattern_contains(scope, bp):
+        return True
+    if pattern_contains(bp, scope):
+        return False
+    return patterns_overlap(scope, bp)
+
+
 def _bad_source_key(k):
     """Return a human reason string if `k` is NOT a well-formed source key, else None.
     The contract (see make_empty_ir) is a (kind, id, pointer) TRIPLE: `kind` and

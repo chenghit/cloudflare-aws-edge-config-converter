@@ -12,7 +12,7 @@ CDN pipeline 把以下 Cloudflare 规则类型转换为 CloudFront 等价物：
 |-----------|----------------------|
 | Redirect Rules | CloudFront Functions (viewer-request) |
 | URL Rewrite Rules | CloudFront Functions (viewer-request) |
-| Configuration Rules | Distribution 设置（最低 TLS 版本、viewer 协议策略） |
+| Configuration Rules | 最低 TLS 版本、回源协议（来自 SSL 模式） |
 | Origin Rules | CloudFront Functions (`updateRequestOrigin`) 或独立 cache behaviors |
 | Bulk Redirects | KVS + CloudFront Functions |
 | Request Header Transform | CloudFront Functions + Origin Request Policy |
@@ -23,25 +23,51 @@ CDN pipeline 把以下 Cloudflare 规则类型转换为 CloudFront 等价物：
 | Response Header Transform | Response Headers Policy + CloudFront Functions (viewer-response) |
 | Compression Rules | Cache policy `enable_gzip` / `enable_brotli` |
 
+### 按扩展名默认缓存
+
+没有 Cache Rule 时，Cloudflare 只缓存特定扩展名的文件（`.js`、`.css`、`.jpg` 等，共 50 多种）。源站没发 `Cache-Control` 就缓存两小时。HTML 和 API 响应不缓存。CloudFront 没有这种规则，所以工具把这个判断写进 viewer-request 函数。Cache Rule 已经决定缓不缓存的 behavior，不挂这个函数。
+
+函数每百万次请求收费 0.10 美元。如果源站给静态文件、页面和 API 响应都发了正确的 `Cache-Control`，就不需要这个判断。把某个域名的 Terraform 变量 `cloudflare_default_caching` 设成 `false`，就关掉了。只为这个判断挂函数的 behavior 会去掉函数，缓存多久由源站的 `Cache-Control` 决定。关掉能省函数费用的域名，`migration-report.html` 里有清单。
+
+响应里带 `Set-Cookie` 的文件，Cloudflare 默认不缓存。CloudFront 会缓存，还会把同一个 cookie 发给所有访客。静态文件不要设 cookie，要设就同时发 `Cache-Control: no-store`。
+
+### 缓存键和 `Authorization`
+
+Cloudflare 缓存键里的 header、cookie、语言、国家、设备类型，都会放进 CloudFront 的缓存键。语言，以及用 `check_presence`、`contains` 的 cookie 和 header，Cloudflare 会把值归类。CloudFront 按完整的值各存一份，命中率会低一些。报告会列出这类规则。
+
+Cloudflare 的 Cache Rule 设了 `cache: true`，带 `Authorization` 的请求也能缓存，能不能共享再由响应决定。函数看不到响应，所以工具把 `Authorization` 加进缓存键。访客不会拿到别人的文件，只是每个值各存一份。
+
+### 协议
+
+访客用 `http://` 访问，一律跳转到 `https://`，即使 Cloudflare 原来允许 `http://`。CloudFront 先跳转，后运行函数。所以只针对 `http://` 请求的规则转不了，比如把 `http://example.com/promo` 跳到另一个网站。报告会列出这类规则。
+
+CloudFront 用什么协议回源，看 Cloudflare 的 SSL 模式：Off 和 Flexible 用 http，其他模式用 https。2026-12-24 之前的备份里没有 SSL 模式，工具会用 https，并在报告里说明。
+
+用 https 回源时，CloudFront 一定会检查源站证书，Cloudflare 的 Full 模式不检查。自签名、过期、域名不符的证书，以及 Cloudflare Origin CA 签的证书，都会让访客看到 502。请先换成公共 CA 签发的证书。
+
+### 批量重定向
+
+只转换已启用的批量重定向规则用到的列表。开了 `subpath_matching` 的条目，还有只针对 `http://` 的条目，不转换，会写进报告。2026-12-24 之前的备份里没有这些规则，工具会转换全部列表，并在报告里说明。
+
 ### 条件式缓存绕过（cache bypass）
 
 CloudFront 没有请求时“跳过缓存”的开关。缓不缓存由 behavior 上的 cache policy 定死，而 behavior 只按路径选择，不看 cookie、header 和 query。Cloudflare 的 Cache Rule 却可以按条件 bypass 缓存，例如带 `wordpress_logged_in` cookie 时，或者 `?test=true`。转换这类规则时，工具会生成 viewer-request CloudFront Function，给匹配的请求注入 `x-cf-cache-bypass` header。这个 header 的值每个请求都不同，并且算进 cache key。于是每个匹配请求的 cache key 都是唯一的，必然 miss，必然回源。这是强制 **miss**，不是真正的跳过：响应仍会存下来，只是存在永不复用的一次性 key 下。对访客来说，效果完全一致。
 
-支持的 bypass 条件：能在边缘计算的字段都可以，做存在性检查或标量值比较。包括 cookie（`http.cookie`、`http.request.cookies["name"]`）、具名 request header（`http.request.headers["name"]`）、具名 query 参数（`http.request.uri.args["name"]`）、query / user-agent / path 子串、method、referer，以及 geo/device 的 `CloudFront-Viewer-*` 字段。bypass 条件和其他所有规则类型共用同一个 CFF 条件渲染器，别处能转的这里都能转。
+支持的 bypass 条件：能在边缘计算的字段都可以，包括整个 cookie 字符串（`http.cookie`）、query / user-agent / path 子串、method、referer，以及 geo/device 的 `CloudFront-Viewer-*` 字段。具名的 cookie、header、query 参数只能判断有没有，例如 `len(http.request.cookies["name"]) > 0`。bypass 条件和其他所有规则类型共用同一个 CFF 条件渲染器，别处能转的这里都能转。
 
 注意：
-- 多值形式 `any(http.request.cookies["x"][*] == "v")`（以及 header/arg 的等价写法）**不**转换。工具会报告为 non-convertible，不去猜它的意图。
+- 比较具名 cookie、header、query 参数的值，**不**转换。`http.request.cookies["x"][0] eq "v"` 和 `any(http.request.cookies["x"][*] == "v")` 都不行。cookie 可以改写成 `http.cookie contains "x=v"`，这种能转。工具会报告为 non-convertible，不去猜它的意图。
 - bypass 在哪些 behavior 上运行，哪些 behavior 就多一次 CFF 调用开销。它会写入 cache key，所以匹配的请求还会留下一次性缓存条目。这些条目无害，永不复用，会自然过期淘汰。
 
 ### 源站转发与 Host 覆盖
 
 Cloudflare 把完整请求转发给源站。CloudFront 会剥掉所有不在 cache key 里的内容，除非有 **origin request policy (ORP)** 转发。每个 behavior 的 ORP 按以下优先级选择。选择以 domain 为单位，all-or-nothing，所以不会出现 behavior 转发的内容少于它的 CFF 所需的情况：
 
-1. **S3 + OAC 源站 → 不用 ORP。** OAC 对请求签名（SigV4），转发 viewer Host 或任意 header 都会破坏签名（403）。Host 由 CloudFront 自己设为 bucket 域名。
+1. **S3 + OAC 源站 → 不用 ORP，或者只转发 `CloudFront-*` header。** OAC 对请求签名（SigV4），转发 viewer Host 会破坏签名（403）。Host 由 CloudFront 自己设为 bucket 域名。函数要读 `CloudFront-Viewer-Country` 这类 header 时，用一个单独的 ORP，只转发这几个 header。如果 Origin Rule 把 `/api/*` 这样的路径转到 S3 以外的主机，这个路径的 behavior 会直接用那台主机做源站，ORP 按第 2、3 条选。如果按路径以外的条件转，比如按请求方法，就列入报告，不转换。
 2. **domain 里任一 behavior 需要 CloudFront native headers**（`CloudFront-Viewer-Country`、device 标志等，因为某条规则要读它们）→ 该 domain 的**每个**非 S3 behavior 都挂**自定义 ORP**（`allViewerAndWhitelistCloudFront`）。它转发所有 viewer headers（含 Host），**外加** CloudFront-* native headers。读 native header 的 CFF 无论落在哪个 behavior 都能看到。
 3. **否则 → 托管 AllViewer。** 转发所有 viewer headers（含 Host），与 Cloudflare 默认一致。
 
-**Host 覆盖**（Cloudflare Origin Rule）**不**影响这个选择。源站 Host 由 CFF 里的 `cf.updateRequestOrigin({hostHeader})` 设置，这个显式值优先于 ORP 转发的任何 Host（已实测）。所以同一个 behavior 可以既需要 native headers（→ 自定义 ORP，它也转发 Host），又覆盖 Host，两者不冲突。不存在“Host 覆盖 → 丢弃 viewer Host”的 ORP。旧的 `AllViewerExceptHostHeader` 选择已删除：它会让不匹配的请求无 Host 可用，而且毫无收益，`hostHeader` 本来就优先。
+**Host 覆盖**（Cloudflare Origin Rule）**不**影响这个选择。源站 Host 由 CFF 里的 `cf.updateRequestOrigin({hostHeader})` 设置，这个显式值优先于 ORP 转发的任何 Host（已实测）。规则只改源站域名时，源站收到的仍是访客的 Host，和 Cloudflare 一样。所以同一个 behavior 可以既需要 native headers（→ 自定义 ORP，它也转发 Host），又覆盖 Host，两者不冲突。不存在“Host 覆盖 → 丢弃 viewer Host”的 ORP。旧的 `AllViewerExceptHostHeader` 选择已删除：它会让不匹配的请求无 Host 可用，而且毫无收益，`hostHeader` 本来就优先。
 
 ## CDN Pipeline——不能转换的内容
 
@@ -119,8 +145,10 @@ CloudFront Functions 有 10 KB 的**硬**大小限制，无法通过 Service Quo
 
 CloudFront path patterns 只支持 `*` 和 `?` 通配符，不支持 regex。当 Cloudflare 规则用了 regex/复杂 path 表达式，又无法映射为单个通配符 pattern 时：
 
-- **Cache Rules**（TTL / cache-key 设置）：cache 设置作用于某个具体 behavior 的 cache policy，所以规则的范围必须能用该 behavior 的 path pattern 表达。表达不了的（regex、多字段 AND、取反 path）会记录并报告为 **non-convertible**，不会路由到 Lambda@Edge 条件式缓存 handler（那个 sink 曾经存在、无人消费、会静默丢规则，已删除）。
+- **Cache Rules**（TTL / cache-key 设置）：cache 设置作用于某个具体 behavior 的 cache policy，所以规则的范围必须能用该 behavior 的 path pattern 表达。表达不了的（regex、多字段 AND、取反 path）会记录并报告为 **non-convertible**。
 - **其他规则类型**（redirect、rewrite、header transform、cache **bypass**）：在 CloudFront Function 里运行，函数会逐请求计算完整条件。它们落在默认 `"*"` behavior，条件渲染进 CFF JS（基于 `request.uri` 匹配）。regex/复杂 path 仍然有效，只是没有独立的 cache behavior。
+
+CloudFront 按 rewrite 之前的路径选 cache behavior，Cloudflare 的 Cache Rules 看的是 rewrite 之后的路径。如果新路径属于另一个 cache behavior，报告会写出是哪条 rewrite 规则。
 
 ### 不可转换项的处理方式
 
@@ -243,6 +271,6 @@ packer 保留 Cloudflare 固定的阶段顺序（custom → rate → managed）�
 ### 本工具不配置的功能
 
 - **CloudFront access logging**：涉及 S3 bucket、日志格式、共享还是按域名分等决策，超出迁移范围。
-- **Lambda@Edge**：本工具不生成任何 Lambda@Edge 函数。Cloudflare 默认会把约 70 种扩展名的文件缓存两小时，CloudFront 没有这个默认行为。需要的话，`migration-report.html` 里有现成的 origin-response 函数，自己在 `us-east-1` 创建，再填到域名 `main.tf` 的 `default_lambda_function_associations`。
+- **Lambda@Edge**：本工具不生成任何 Lambda@Edge 函数。所有逻辑都在 CloudFront Functions 里。确实需要时，比如要修改错误响应，请自己加到生成的 Terraform module 里。
 - **带内联内容的自定义错误页**：工具**不**生成 CFF+KVS 错误页（该路径已退役）。CloudFront 原生 `custom_error_response` 能表达 status/path/remap 的 Custom error 规则才会转换，否则报告为 non-convertible（见上面的 Custom Error 行）。
 - **DNS 切换**：工具会生成 CloudFront distributions，但不会动 DNS 记录。确认配置没问题后，你自己更新 DNS 指向 CloudFront。

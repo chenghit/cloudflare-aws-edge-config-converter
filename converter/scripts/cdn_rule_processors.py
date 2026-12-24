@@ -14,7 +14,7 @@ from cdn_expr_parser import (
     header_mutation_capability_reason, HEADER_OPS_ACCEPTED_FOR_VALIDATION_BY_PHASE,
     LOWERED_EMPTY_NONE, LOWERED_EMPTY_DELETE_HEADER, LOWERED_EMPTY_CLEAR_QUERY,
     VIEWER_RESPONSE_GAP_REASON,
-    host_leaf_is_routing,
+    host_leaf_is_routing, fold_condition, parse_dynamic_expression, _ParseError,
 )
 from cdn_rhp_capabilities import security_capability, is_static_cors_header
 
@@ -175,6 +175,47 @@ def _resolve_ip_list_in_condition(condition, ip_lists):
     return condition, None
 
 
+_HTTP_ONLY_REASON = ("The rule applies to http:// requests. CloudFront redirects those to https:// "
+                     "before a function can run, so the rule would never match.")
+
+
+def _under_https(cond):
+    """The condition as it is for an https:// request (see fold_condition). Viewers are always
+    redirected to https, so functions and cache behaviors never see http://."""
+    return fold_condition(cond, _scheme_leaf_value,
+                          lambda out: _with_dropped(out, cond, [_HTTP_ONLY_REASON]))
+
+
+def _scheme_leaf_value(leaf):
+    op = leaf.get("op", "")
+    negated = op.startswith("not_")
+    op = op[4:] if negated else op
+    if leaf.get("field") == "ssl":
+        return ((leaf.get("value") is True) == (op == "eq")) != negated
+    if (leaf.get("field") == "full_uri" and not leaf.get("size_check")
+            and op in ("eq", "starts_with", "wildcard", "strict_wildcard", "matches")
+            and str(leaf.get("value", "")).lower().lstrip("^").startswith("http://")):
+        return negated
+    return None
+
+
+def _with_dropped(cond, before, reasons):
+    """Note on a condition that OR branches were left out. process_domain reports it."""
+    return {**cond, "_dropped": cond.get("_dropped", []) + before.get("_dropped", []) + reasons}
+
+
+def take_dropped_branches(results):
+    """Remove the notes of _with_dropped from the results of one rule and return them."""
+    found = {}
+    stack = [(r or {}).get("condition") for r in (results if isinstance(results, list) else [results])]
+    while stack:
+        cond = stack.pop()
+        if isinstance(cond, dict):
+            found.update(dict.fromkeys(cond.pop("_dropped", [])))
+            stack.extend(iter_condition_children(cond))
+    return list(found)
+
+
 def _prune_unmappable(condition, target="cff"):
     """Apply the conservative unmappable-field policy to a structured condition.
 
@@ -193,20 +234,20 @@ def _prune_unmappable(condition, target="cff"):
     # references an unmappable field (this only narrows the match — safe), keep
     # the rest. If every branch is dropped, the whole condition is unmappable.
     if "logic" in condition and condition["logic"] == "or":
-        kept, first_bad = [], None
+        kept, first_bad, dropped = [], None, []
         for p in condition.get("parts", []):
             bad = condition_unmappable_fields(p, target)
             if bad:
                 first_bad = first_bad or bad[0][1]
+                dropped.append(bad[0][1])
             else:
                 kept.append(p)
         if first_bad is None:
             return condition, None      # nothing unmappable
         if not kept:
             return None, first_bad      # every branch dropped
-        if len(kept) == 1:
-            return kept[0], None
-        return {**condition, "parts": kept}, None
+        out = kept[0] if len(kept) == 1 else {**condition, "parts": kept}
+        return _with_dropped(out, condition, dropped), None
     # AND / NOT / bare leaf → cannot safely drop; whole op is non-convertible.
     bad = condition_unmappable_fields(condition, target)
     if not bad:
@@ -306,6 +347,11 @@ def _screen_unmappable(rule, cond, raw_expr, ip_lists, target="cff"):
     non-None raw_expr means the expression was genuinely unparseable.
     """
     if cond:
+        cond = _under_https(cond)
+        if cond is False:
+            return None, None, _make_non_convertible(rule, _HTTP_ONLY_REASON)
+        if cond is True:
+            cond = {"always": True}
         cond, ip_reason = _resolve_ip_list_in_condition(cond, ip_lists)
         if ip_reason:
             return cond, raw_expr, _make_non_convertible(rule, ip_reason)
@@ -464,6 +510,30 @@ def _extract_path_pattern(condition, expression):
 
 # ── Rule type processors ────────────────────────────────────────────────────
 
+def _only_changes_scheme(target_url, preserve_qs):
+    """True if a redirect target is the requested URL with https:// (same host, path and query)."""
+    try:
+        node = parse_dynamic_expression(target_url["expression"])
+    except (KeyError, TypeError, AttributeError, _ParseError):
+        return False
+    args = node.get("args", [])
+    values = [a.get("value") for a in args]
+    if node.get("func") == "concat":
+        return values in (["https://", "http.host", "http.request.uri"],
+                          ["https://", "http.host", "http.request.uri.path"]) and (
+            values[2] == "http.request.uri" or preserve_qs)
+    if not values or values[0] != "http.request.full_uri" or len(values) < 3:
+        return False
+    pattern, replacement = values[1], values[2]
+    if node.get("func") == "regex_replace":
+        return (pattern.lstrip("^").replace("\\/", "/"), replacement) in (
+            ("http://", "https://"), ("http:", "https:"))
+    if node.get("func") == "wildcard_replace" and pattern.startswith("http://"):
+        n = iter(range(1, pattern.count("*") + 1))
+        return replacement == "https://" + re.sub(r"\*", lambda m: "${%d}" % next(n), pattern[7:])
+    return False
+
+
 def process_redirect_rule(rule, ip_lists, phase):
     """Process a Redirect Rule (http_request_dynamic_redirect)."""
     expr = rule.get("expression", "true")
@@ -483,14 +553,6 @@ def process_redirect_rule(rule, ip_lists, phase):
     if bad:
         return _make_non_convertible(rule, bad)
 
-    # round-25 finding 3: the old HTTP→HTTPS shortcut (condition full_uri wildcard "http://*"
-    # → distribution viewer_protocol_policy=redirect-to-https) is REMOVED. It bypassed ALL
-    # action validation — it fired regardless of the rule's actual target/status/preserve-qs,
-    # so a rule redirecting to a FIXED url with status 307 was silently turned into a
-    # scheme-only VPP redirect (301, host/path/query preserved) — NOT equivalent. Such a rule
-    # now flows through the normal redirect path + full action schema like any other; a genuine
-    # scheme-only redirect converts to a CFF redirect faithfully.
-
     # status_code ∈ supported set; preserve_query_string a bool (round-25 finding 2) — before
     # any conversion, so a bad status (999) / non-bool preserve_qs can't be stamped EXACT.
     # (from_value shape already validated by validate_action_object above.)
@@ -508,6 +570,19 @@ def process_redirect_rule(rule, ip_lists, phase):
     # Check ip.src convertibility
     if phase in IP_SRC_NON_CONVERTIBLE_PHASES and _uses_ip_src(cond, raw_expr):
         return _make_non_convertible(rule, "ip.src condition in Cache Rules cannot be converted; CFF cannot control caching decisions")
+
+    if _under_https(cond) is False and _only_changes_scheme(target_url, preserve_qs):
+        # The distribution does this itself, and a function would never see the http:// request.
+        return {
+            "type": "distribution_setting",
+            "setting": "viewer_protocol_policy", "value": "redirect-to-https",
+            "cf_source_rule": rule.get("id", ""),
+            "description": rule.get("description", ""),
+            "warning": (
+                f"Redirect rule \"{rule.get('description') or rule.get('id', '')}\" (http:// to https://) "
+                "became the viewer protocol policy `redirect-to-https`. It covers every path of the "
+                "domain. CloudFront answers GET and HEAD with 301 and other methods with 307."),
+        }
 
     # Resolve IP lists + screen unmappable condition fields.
     cond, raw_expr, nc = _screen_unmappable(rule, cond, raw_expr, ip_lists)
@@ -600,6 +675,11 @@ def process_rewrite_rule(rule, ip_lists, phase):
     return op
 
 
+# "full" and "strict" use https; CloudFront always checks the certificate, as "strict" does.
+SSL_MODE_ORIGIN_PROTOCOL = {"off": "http", "flexible": "http", "full": "https", "strict": "https",
+                            "origin_pull": "https"}
+
+
 def _config_setting_scope_ok(cond, raw_expr):
     """True if a Configuration Rule condition can be honored by a DISTRIBUTION-level
     setting (ssl / min_tls_version apply to the whole distribution, per connection —
@@ -659,33 +739,24 @@ def process_config_rule(rule, ip_lists, phase):
                 "owned_key_segments": [[setting]],
             })
         elif setting == "ssl":
-            # ssl mode → ViewerProtocolPolicy, which is PER-CACHE-BEHAVIOR in
-            # CloudFront (required on each, not inherited — verified vs AWS docs).
-            # The scaffold applies this one value to the default AND every ordered
-            # behavior, so it's a site-wide policy. That's only faithful when the
-            # rule is unconditional / pure host-routing (site-wide after routing);
-            # a per-request condition (path/header/geo) can't select a subset of
-            # behaviors here, so report it rather than apply site-wide (widening).
+            # The SSL mode decides whether Cloudflare connects to the origin with http or https.
+            # (Whether visitors use https is up to other Cloudflare settings.)
             if not _scope_ok:
                 results.append({
                     "type": "non_convertible",
                     "cf_source_rule": rule.get("id", ""),
                     "description": f"{rule.get('description', '')}: {setting}",
-                    "reason": ("ssl mode maps to ViewerProtocolPolicy applied to all "
-                               "cache behaviors (site-wide); it can't be gated by a "
-                               "per-request condition without widening. "
+                    "reason": ("CloudFront sets the protocol to the origin per origin, not per request. "
                                f"Condition: {expr}"),
                     "owned_key_segments": [[setting]],
                 })
             else:
                 results.append({
                     "type": "distribution_setting",
-                    "setting": "viewer_protocol_policy",
-                    "value": "redirect-to-https" if value == "full" else "allow-all",
+                    "setting": "origin_protocol",
+                    "value": SSL_MODE_ORIGIN_PROTOCOL.get(value, "https"),
                     "cf_source_rule": rule.get("id", ""),
                     "description": rule.get("description", ""),
-                    # This EXACT conversion owns the `ssl` source leaf → _place_result records an EXACT
-                    # claim for it (else the leaf is a silent drop the finalize gate flags).
                     "owned_key_segments": [[setting]],
                 })
         elif setting == "min_tls_version":
@@ -875,6 +946,9 @@ def process_cache_rule(rule, ip_lists, phase):
             result["params"]["edge_ttl_override"] = edge_ttl.get("default", 0)
         elif mode == "respect_origin":
             result["params"]["edge_ttl_respect_origin"] = True
+        elif mode == "bypass_by_default":
+            # The origin's Cache-Control decides, and nothing is cached without it.
+            result["params"]["edge_ttl_bypass_by_default"] = True
         status_code_ttl = edge_ttl.get("status_code_ttl", [])
         if status_code_ttl:
             result["params"]["status_code_ttl"] = status_code_ttl
@@ -918,20 +992,14 @@ def process_cache_rule(rule, ip_lists, phase):
                 result["params"]["cache_key_qs_consumed"] = consumed
             # mode None → unrecognized shape: left for the leaf inventory to flag NC.
 
-        headers = custom_key.get("header", {})
-        if isinstance(headers, dict):
-            if headers.get("include"):
-                result["params"]["cache_key_headers"] = headers["include"]
-            if headers.get("contains"):
-                result["params"]["cache_key_header_contains"] = headers["contains"]
-
-        user = custom_key.get("user", {})
-        if user.get("device_type"):
-            result["params"]["cache_key_device_type"] = True
-        if user.get("geo"):
-            result["params"]["cache_key_geo"] = True
-        if user.get("lang"):
-            result["params"]["cache_key_lang"] = True
+    headers, cookies, owned, finer = _cache_key_values(cache_key)
+    if headers or cookies:
+        result["params"].update(cache_key_headers=headers, cache_key_cookies=cookies,
+                                cache_key_owned=owned)
+        if finer:
+            result["warning"] = (
+                f"Cache Rule \"{rule.get('description') or rule.get('id', '')}\": CloudFront keeps a copy per "
+                f"full value of {', '.join(finer)}. Cloudflare groups the values, so its hit rate is higher.")
 
     # Other settings
     if "origin_cache_control" in action_params:
@@ -948,11 +1016,49 @@ def process_cache_rule(rule, ip_lists, phase):
     # override_origin produces an effect above).
     # RECURSE to LEAVES (round-10 #2): a top-level inventory treats the whole
     # `cache_key`/`edge_ttl` subtree as mapped, so a nested leaf the processor never
-    # consumed (cache_key.custom_key.cookie.include, edge_ttl.mode=bypass_by_default)
+    # consumed (cache_key.custom_key.host.resolved)
     # vanishes. Enumerate every leaf path so accounting can flag the unconsumed ones.
     result["_configured"] = _leaf_paths(action_params)
 
     return result
+
+
+_DEVICE_HEADERS = ["CloudFront-Is-Desktop-Viewer", "CloudFront-Is-Mobile-Viewer", "CloudFront-Is-Tablet-Viewer"]
+
+
+def _cache_key_values(cache_key):
+    """The header, cookie and visitor parts of a Cloudflare cache key: (headers, cookies, the key
+    segments they come from, names that CloudFront separates more finely)."""
+    headers, cookies, owned, finer = [], [], [], []
+
+    def take(values, into, segments, is_finer=False):
+        names = [v for v in values if isinstance(v, str)]
+        if names:
+            for n in names:
+                # Header names don't depend on case, cookie names do.
+                if n not in into and (into is cookies or n.lower() not in [h.lower() for h in into]):
+                    into.append(n)
+            owned.append(segments)
+            if is_finer:
+                finer.extend(f"`{n}`" for n in names if f"`{n}`" not in finer)
+
+    custom = cache_key.get("custom_key") or {}
+    for part, into in (("header", headers), ("cookie", cookies)):
+        spec = custom.get(part)
+        if isinstance(spec, dict):
+            for key in ("include", "check_presence", "contains"):
+                # `contains` is {name: [values]}
+                take(spec.get(key) or [], into, ["cache_key", "custom_key", part, key], key != "include")
+    user = custom.get("user") or {}
+    if user.get("device_type"):
+        take(_DEVICE_HEADERS, headers, ["cache_key", "custom_key", "user", "device_type"])
+    if user.get("geo"):
+        take(["CloudFront-Viewer-Country"], headers, ["cache_key", "custom_key", "user", "geo"])
+    if user.get("lang"):
+        take(["Accept-Language"], headers, ["cache_key", "custom_key", "user", "lang"], True)
+    if cache_key.get("cache_by_device_type"):
+        take(_DEVICE_HEADERS, headers, ["cache_key", "cache_by_device_type"])
+    return headers, cookies, owned, finer
 
 
 def _qs_selector(qs):

@@ -85,7 +85,7 @@
 
 ## Lambda@Edge Function Cannot Be Deleted During Destroy
 
-The tool generates no Lambda@Edge functions. This applies only if you added one by hand, for example the default caching function from the report.
+The tool generates no Lambda@Edge functions. This applies only if you added one by hand.
 
 **Problem**: `terraform destroy` fails with `InvalidParameterValueException: Lambda was unable to delete ... because it is a replicated function`
 

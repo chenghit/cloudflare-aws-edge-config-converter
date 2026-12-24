@@ -14,7 +14,7 @@ The CDN pipeline converts these Cloudflare rule types to CloudFront equivalents:
 |-----------|----------------------|
 | Redirect Rules | CloudFront Functions (viewer-request) |
 | URL Rewrite Rules | CloudFront Functions (viewer-request) |
-| Configuration Rules | Distribution settings (minimum TLS version, viewer protocol policy) |
+| Configuration Rules | Minimum TLS version, and the protocol to the origin (from the SSL mode) |
 | Origin Rules | CloudFront Functions (`updateRequestOrigin`) or independent cache behaviors |
 | Bulk Redirects | KVS + CloudFront Functions |
 | Request Header Transform | CloudFront Functions + Origin Request Policy |
@@ -25,25 +25,51 @@ The CDN pipeline converts these Cloudflare rule types to CloudFront equivalents:
 | Response Header Transform | Response Headers Policy + CloudFront Functions (viewer-response) |
 | Compression Rules | Cache policy `enable_gzip` / `enable_brotli` |
 
+### Default caching by file extension
+
+Without a Cache Rule, Cloudflare caches files with certain extensions (`.js`, `.css`, `.jpg` and about 50 others) for two hours when the origin sends no `Cache-Control`. It doesn't cache HTML or API responses. CloudFront has no such rule, so the tool puts the check into the viewer-request function of the cache behaviors where no Cache Rule decides.
+
+A function call costs $0.10 per million requests. You don't need the check if your origin sends the right `Cache-Control` for static files, pages and API responses. To turn it off for a domain, set the Terraform variable `cloudflare_default_caching` to `false`. Behaviors that had the function only for this check then have no function, and CloudFront follows the origin's `Cache-Control`. `migration-report.html` lists the domains where this saves a function.
+
+Cloudflare doesn't cache such a file if the response sets a cookie. CloudFront does, and sends the same cookie to every visitor. Don't set cookies on static files, or send `Cache-Control: no-store` with them.
+
+### Cache key and `Authorization`
+
+Headers, cookies, language, country and device type in a Cloudflare cache key go into the CloudFront cache key. For the language, and for cookies and headers with `check_presence` or `contains`, Cloudflare groups the values. CloudFront keeps a copy per full value, so its hit rate is lower. The report names these rules.
+
+`cache: true` in a Cloudflare Cache Rule also applies to requests with an `Authorization` header. Cloudflare then looks at the response before it shares a copy. A function can't see the response, so the tool adds `Authorization` to the cache key there. Visitors never get each other's files, but each value has its own copy.
+
+### Protocols
+
+Viewers always get a redirect from `http://` to `https://`, also if the Cloudflare zone allowed `http://`. CloudFront redirects before a function runs. A rule that needs an `http://` request, such as a redirect of `http://example.com/promo` to another site, is reported as non-convertible.
+
+The Cloudflare SSL mode decides how CloudFront connects to the origin: http for Off and Flexible, https for the other modes. Backups made before 2026-12-24 don't contain the mode. The tool then uses https and says so in the report.
+
+CloudFront always checks the certificate of an https origin. Cloudflare in Full mode doesn't. A self-signed, expired or Cloudflare Origin CA certificate, or one for another host name, gives visitors a 502 error. Install a certificate from a public CA first.
+
+### Bulk redirects
+
+The tool converts the lists that an enabled bulk redirect rule uses. Items with `subpath_matching` and items for `http://` only are reported and not converted. Backups made before 2026-12-24 don't contain the rules. The tool then converts all lists and says so in the report.
+
 ### Conditional cache bypass
 
 CloudFront has no request-time "skip the cache" switch. The cache policy on a behavior fixes the cache decision, and CloudFront selects behaviors only by path, never by cookie, header or query. A Cloudflare Cache Rule can bypass the cache on a condition, e.g. when a `wordpress_logged_in` cookie is present, or on `?test=true`. To convert such a rule, the tool emits a viewer-request CloudFront Function. For matching requests, the function injects a header (`x-cf-cache-bypass`) whose value is unique per request, and that header is part of the cache key. Each matching request then gets a unique cache key, so it always misses and is always fetched from origin. This is a forced **miss**, not a true skip: the response is still stored, under a one-time key that's never reused. The effect for the viewer is identical.
 
-A bypass condition can be an existence check or a scalar value comparison on any field the converter can evaluate at the edge: cookies (`http.cookie`, `http.request.cookies["name"]`), named request headers (`http.request.headers["name"]`), named query args (`http.request.uri.args["name"]`), query / user-agent / path substrings, method, referer, and the geo/device `CloudFront-Viewer-*` fields. The bypass condition runs through the same CFF condition renderer as every other rule type, so whatever converts elsewhere converts here too.
+A bypass condition can use any field the converter can evaluate at the edge: the cookie string (`http.cookie`), query / user-agent / path substrings, method, referer, and the geo/device `CloudFront-Viewer-*` fields. For a named cookie, header or query arg, it can check whether it exists, e.g. `len(http.request.cookies["name"]) > 0`. The bypass condition runs through the same CFF condition renderer as every other rule type, so whatever converts elsewhere converts here too.
 
 Caveats:
-- The multi-value form `any(http.request.cookies["x"][*] == "v")` (and the header/arg equivalents) is **not** converted. The tool reports it as non-convertible and does not guess.
+- Comparing the value of a named cookie, header or query arg is **not** converted, neither as `http.request.cookies["x"][0] eq "v"` nor as `any(http.request.cookies["x"][*] == "v")`. The tool reports it as non-convertible and does not guess. For a cookie, `http.cookie contains "x=v"` does convert.
 - The bypass costs a CFF invocation on the behaviors it runs on. Because it writes into the cache key, matching requests also produce one-time cache entries. These are harmless: they're never re-served and age out.
 
 ### Origin forwarding & Host override
 
 Cloudflare forwards the full request to origin. CloudFront strips everything not in the cache key unless an **origin request policy (ORP)** forwards it. The tool chooses each behavior's ORP by the priority below. The choice is all-or-nothing per domain, so a behavior never ends up under-forwarded relative to its CFF:
 
-1. **S3 + OAC origin → no ORP.** OAC signs the request (SigV4); forwarding the viewer Host or arbitrary headers breaks the signature (403). CloudFront sets Host to the bucket domain itself.
+1. **S3 + OAC origin → no ORP, or one that forwards only `CloudFront-*` headers.** OAC signs the request (SigV4), and forwarding the viewer Host breaks the signature (403). CloudFront sets Host to the bucket domain itself. If a function reads a header such as `CloudFront-Viewer-Country`, a separate ORP forwards just that header. If an Origin Rule sends a path such as `/api/*` to a host that isn't S3, the behavior for that path gets this host as its origin and points 2 and 3 apply to it. A rule that does so on another condition, e.g. the method, is reported as non-convertible.
 2. **Any behavior in the domain needs CloudFront native headers** (`CloudFront-Viewer-Country`, device flags, etc., because some rule reads them) → a **custom ORP** (`allViewerAndWhitelistCloudFront`) is attached to **every** non-S3 behavior of that domain. It forwards all viewer headers (including Host) **plus** the CloudFront-* native headers, so a CFF that reads a native header sees it on whichever behavior it runs on.
 3. **Otherwise → managed AllViewer.** It forwards all viewer headers (including Host), which matches Cloudflare's default.
 
-A **Host override** (Cloudflare Origin Rule) does **not** change this choice. The CFF sets the origin Host via `cf.updateRequestOrigin({hostHeader})`, and that explicit value wins over whatever Host the ORP forwards (verified live). So a behavior can need native headers (→ custom ORP, which also forwards Host) and override the Host at the same time, with no conflict. There is no "Host override → drop the viewer Host" ORP. The old `AllViewerExceptHostHeader` choice was removed: it stranded non-matching requests and bought nothing, since `hostHeader` already wins.
+A **Host override** (Cloudflare Origin Rule) does **not** change this choice. The CFF sets the origin Host via `cf.updateRequestOrigin({hostHeader})`, and that explicit value wins over whatever Host the ORP forwards (verified live). A rule that changes only the origin's name keeps the viewer's Host, as on Cloudflare. So a behavior can need native headers (→ custom ORP, which also forwards Host) and override the Host at the same time, with no conflict. There is no "Host override → drop the viewer Host" ORP. The old `AllViewerExceptHostHeader` choice was removed: it stranded non-matching requests and bought nothing, since `hostHeader` already wins.
 
 ## CDN Pipeline — What Does NOT Get Converted
 
@@ -121,8 +147,10 @@ Quotas are labeled **soft** (raisable) or **hard** (must redesign). Soft quotas 
 
 CloudFront path patterns only support the `*` and `?` wildcards, with no regex. When a Cloudflare rule uses a regex/complex path expression that cannot be mapped to a single wildcard pattern:
 
-- **Cache Rules** (TTL / cache-key settings): a cache setting is applied to a specific behavior's cache policy, so its scope must be expressible as that behavior's path pattern. A scope that isn't (regex, a multi-field AND, a negated path) is recorded and reported as **non-convertible**. It is not routed to a Lambda@Edge conditional-cache handler (an earlier version had one, but nothing consumed its output and rules were dropped silently; it was removed).
+- **Cache Rules** (TTL / cache-key settings): a cache setting is applied to a specific behavior's cache policy, so its scope must be expressible as that behavior's path pattern. A scope that isn't (regex, a multi-field AND, a negated path) is recorded and reported as **non-convertible**.
 - **Other rule types** (redirect, rewrite, header transform, cache **bypass**): these run in a CloudFront Function, which evaluates the full condition per request. They land on the default `"*"` behavior, with the condition rendered into the CFF JS (`request.uri`-based matching). A regex/complex path still works, it just isn't a separate cache behavior.
+
+CloudFront chooses the cache behavior by the path from before a rewrite. Cloudflare's Cache Rules see the path from after it. The report names the rewrite rules whose new path belongs to another cache behavior.
 
 ### What happens to non-convertible items
 
@@ -245,6 +273,6 @@ The generated configuration requires manual review before production deployment.
 ### Features not configured by this tool
 
 - **CloudFront access logging**: involves decisions (S3 bucket, log format, shared vs per-domain) outside migration scope.
-- **Lambda@Edge**: the tool generates no Lambda@Edge functions. Cloudflare caches about 70 file extensions for two hours by default, and CloudFront has no such default. If you need it, `migration-report.html` has an origin-response function. Create it in `us-east-1` yourself and set `default_lambda_function_associations` in the domain's `main.tf`.
+- **Lambda@Edge**: the tool generates no Lambda@Edge functions. Everything runs in CloudFront Functions. If you need one, for example to change error responses, add it to the generated Terraform module yourself.
 - **Custom error pages with inline content**: the tool does **not** generate CFF+KVS error pages (that path was retired). Custom error rules convert to native `custom_error_response` when CloudFront can express the status/path/remap, otherwise they are reported non-convertible (see the Custom Error rows above).
 - **DNS cutover**: the tool generates CloudFront distributions but does not modify DNS records. You must update DNS to point to CloudFront after verifying the configuration.

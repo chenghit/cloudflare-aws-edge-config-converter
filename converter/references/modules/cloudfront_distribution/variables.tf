@@ -114,16 +114,6 @@ variable "default_function_associations" {
   default = []
 }
 
-variable "default_lambda_function_associations" {
-  description = "Lambda@Edge associations for the default cache behavior"
-  type = list(object({
-    event_type   = string
-    lambda_arn   = string
-    include_body = bool
-  }))
-  default = []
-}
-
 # ── Ordered cache behaviors ───────────────────────────────────────────────────
 
 variable "ordered_cache_behaviors" {
@@ -138,11 +128,6 @@ variable "ordered_cache_behaviors" {
     function_associations = optional(list(object({
       event_type   = string
       function_arn = string
-    })), [])
-    lambda_function_associations = optional(list(object({
-      event_type   = string
-      lambda_arn   = string
-      include_body = bool
     })), [])
   }))
   default = []

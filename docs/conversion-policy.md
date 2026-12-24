@@ -1,6 +1,6 @@
 # CDN Conversion Policy — Exact / Lossy / Non-Convertible Decision Rules
 
-> Status: in force. Last updated 2026-12-23. This is the authoritative conversion boundary for the CDN
+> Status: in force. Last updated 2026-12-24. This is the authoritative conversion boundary for the CDN
 > pipeline. [limitations.md](./limitations.md) has the user-facing summary.
 
 ## Purpose
@@ -65,8 +65,8 @@ NC flip STATUS to PARTIAL, which collides with PARTIAL's existing exit-3 "domain
 
 ## What the pipeline reads
 
-The CDN pipeline reads `DNS.txt`, the account-level IP lists and bulk redirect lists, and exactly these
-Cloudflare rule exports. **Any other file in a backup is not read and
+The CDN pipeline reads `DNS.txt`, `SSL.txt`, `Cache-Level.txt`, the account-level IP lists, bulk redirect
+lists and bulk redirect rules, and exactly these Cloudflare rule exports. **Any other file in a backup is not read and
 therefore not converted** (it appears in the ignored-feature report, and the "Explicitly not converted"
 list below explains why):
 
@@ -74,22 +74,92 @@ Redirect Rules, URL Rewrite Rules, Configuration Rules, Origin Rules, Cache Rule
 Transform, Response Header Transform, Custom Error Rules, Compression Rules, Managed Transforms, Cloud
 Connector Rules.
 
+`SSL.txt`, `Cache-Level.txt` and the contents of `Bulk-Redirect-Rules.txt` are missing from backups made
+before 2026-12-24. The report then says that they were not read.
+
 ## Convertible core, per rule family
 
 | Rule family | Converts (`EXACT`, unless noted) | Non-convertible |
 |---|---|---|
 | **Redirect Rules** | CFF viewer-request. Target + condition built from the core allowlist below. | Target/condition using a non-core function, field, or operator. |
-| **Bulk Redirects** | CFF viewer-request + KVS. Each list item becomes a KVS entry. | Any item option other than `source_url`, `target_url`, `status_code`, `preserve_query_string` and `include_subdomains`. |
+| **Bulk Redirects** | CFF viewer-request + KVS. Each item of a list that an enabled rule uses becomes a KVS entry. If two lists have the same URL, the first rule wins. | Items with `subpath_matching: true`, a query string in the source URL, or an `http://` source URL. Rules with a condition other than "the URL is in the list". |
 | **URL Rewrite Rules** | CFF viewer-request. `concat` / `regex_replace` / `wildcard_replace` on `uri.path` / `full_uri` are core. | Non-core function or scope. |
-| **Configuration Rules** | Only the two settings the processor maps: viewer protocol policy (from the `ssl` mode) and minimum TLS version (`min_tls_version`). Every minimum TLS value becomes `TLSv1.2_2021` by design. It counts as `EXACT`, but any other source value than 1.2 gets a warning: 1.0 and 1.1 are raised, 1.3 is lowered. | Everything else: `always_use_https`, HTTP-version toggles, `email_obfuscation`, `browser_check`, `rocket_loader`, `mirage`, `polish`, `hotlink_protection`, `security_level`, `opportunistic_encryption`, `server_side_excludes`, `minify`, etc. |
-| **Origin Rules** | CFF `updateRequestOrigin` with `host` / `host_header` / `port` / `sni` (protocol is inferred from the port, not a source override), or an independent cache behavior. An S3+OAC re-point is dropped as unnecessary. | Non-path scope, or an override CloudFront cannot represent. |
-| **Cache Rules** | Cache policy on a path-pattern behavior (TTL, cache key). Scope must reduce to a single CloudFront path pattern (`*` `?` only). Conditional "bypass cache" → forced-miss CFF (frozen scope, below). | Regex / multi-field / negated-path scope; `status_code_ttl`; `serve_stale`; `origin_error_page_passthru`; `cache_reserve`; `read_timeout`; respect-origin after a TTL override; `browser_ttl` reset; any `ip.src` condition. |
+| **Configuration Rules** | Only the two settings the processor maps: the protocol to the origin (from the `ssl` mode, see [Protocols](#protocols-2026-12-24)) and minimum TLS version (`min_tls_version`). Every minimum TLS value becomes `TLSv1.2_2021` by design. It counts as `EXACT`, but any other source value than 1.2 gets a warning: 1.0 and 1.1 are raised, 1.3 is lowered. | Everything else: `always_use_https`, HTTP-version toggles, `email_obfuscation`, `browser_check`, `rocket_loader`, `mirage`, `polish`, `hotlink_protection`, `security_level`, `opportunistic_encryption`, `server_side_excludes`, `minify`, etc. |
+| **Origin Rules** | CFF `updateRequestOrigin` with `host` / `host_header` / `port` / `sni` (the SSL mode decides the protocol, or the port if the mode is unknown), or an independent cache behavior. All origin rules that match a request go into one `updateRequestOrigin` call, because a second call clears the first. A Host override to the S3 bucket that is already the origin is dropped as unnecessary. On an S3 site, a rule that sends one or more paths to a non-S3 host makes that host the origin of their behaviors. | Non-path scope, an override CloudFront cannot represent, an override from an S3 origin to another bucket, or one to a non-S3 host on a condition other than the path. |
+| **Cache Rules** | Cache policy on a path-pattern behavior (TTL, cache key). Scope must reduce to a single CloudFront path pattern (`*` `?` only). `cache: true` / `cache: false` on a condition that is not a path → the cache decision in the CFF (see [Default caching](#default-caching-2026-12-24)). | Regex / multi-field / negated-path scope; `status_code_ttl`; `serve_stale`; `origin_error_page_passthru`; `cache_reserve`; `read_timeout`; respect-origin after a TTL override; `browser_ttl` reset; any `ip.src` condition. |
 | **Request Header Transform** | CFF viewer-request + ORP. `set` / `remove` of a writable header with a core-allowlist value. | `add` / append (both phases, see below); disallowed/read-only headers; dynamic value using a non-core function or field. |
 | **Response Header Transform** | Static security headers (HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Content-Security-Policy, X-XSS-Protection) via Response Headers Policy. CFF viewer-response `set`/`remove` is **`LOSSY`** (a viewer-response function does not run on origin 4xx/5xx, custom-error, or WAF-blocked responses). | `add` / append duplicate; CORS credentials + wildcard (see [Scope-reset decisions](#scope-reset-decisions-2026-08-12)); a header with no RHP field that is not exactly preservable (e.g. Permissions-Policy). |
 | **Custom Error Rules** | Native `custom_error_response` only: supported status codes (400, 403, 404, 405, 414, 416, 500–504) with `response_page_path` / response-code remap. | Inline body (see [Scope-reset decisions](#scope-reset-decisions-2026-08-12)); response-phase condition; dynamic headers/logic; unsupported status code. |
 | **Compression Rules** | Cache policy `enable_gzip` / `enable_brotli`. | Scope CloudFront cannot express; any `ip.src` condition. |
-| **Managed Transforms** | Only `True-Client-IP` and explicitly supported security headers. | Every other managed transform (Cloudflare-specific). |
+| **Managed Transforms** | Only `True-Client-IP` and the security headers, without `Expect-CT`, which browsers no longer use. | Every other managed transform (Cloudflare-specific). |
 | **Cloud Connector Rules** | An independent behavior selected by path pattern. | Any non-path condition (behaviors select on path only). |
+
+### Default caching (2026-12-24)
+
+Cloudflare decides per request whether a response may be cached. Without a Cache Rule it caches only certain
+file extensions, for two hours if the origin sends no `Cache-Control`. CloudFront has no such rule. The
+converter reproduces it in these steps:
+
+1. The default cache policy has TTLs of 0, 7,200 and 31,536,000 seconds, and all query strings are in the
+   cache key.
+2. The viewer-request function starts with the extension list and an `Authorization` check, then applies
+   every Cache Rule that sets `cache`. The last match wins. A request that must not be cached gets an
+   `x-cf-cache-bypass` header with a random value. The header is part of the cache key, so the request always
+   goes to the origin. The function removes the header if a client sends it.
+3. A cache behavior gets the function only if its requests can have different answers. If a Cache Rule
+   decides for all of them, the cache policy alone is enough.
+4. A behavior that has the function only for the extension list follows the Terraform variable
+   `cloudflare_default_caching`. It is `true` by default. With `false`, the behavior has no function and a
+   default TTL of 0, so CloudFront follows the origin's `Cache-Control`. The report tells the user when this
+   is safe.
+
+Two cases need more care:
+
+- Cache Rules see the path after a rewrite, but CloudFront selects the behavior before it. If a rewrite can
+  run on a behavior, the function decides there.
+- `cache: true` also covers requests with an `Authorization` header. Cloudflare then checks the response,
+  which a function cannot do. Behaviors that such a rule reaches have `Authorization` in the cache key.
+
+`edge_ttl.mode: bypass_by_default` gives TTLs of 0, 0 and 31,536,000 seconds.
+
+### Cache key (2026-12-24)
+
+The CloudFront cache key must separate at least what the Cloudflare key separates. It may separate more, which
+lowers the hit rate but never mixes responses.
+
+| Cloudflare `cache_key` | CloudFront cache key |
+|---|---|
+| `custom_key.header` `include`, `check_presence`, `contains` | The header |
+| `custom_key.cookie` `include`, `check_presence`, `contains` | The cookie |
+| `custom_key.user.geo` | `CloudFront-Viewer-Country` |
+| `custom_key.user.lang` | `Accept-Language` |
+| `custom_key.user.device_type`, `cache_by_device_type` | The desktop, mobile and tablet `CloudFront-Is-*-Viewer` headers |
+| `custom_key.host.resolved` and the rest | `NON_CONVERTIBLE` |
+
+The report warns where the CloudFront key is finer (presence checks, `contains`, language).
+
+### Protocols (2026-12-24)
+
+Viewers always get `redirect-to-https`. CloudFront redirects before a function runs, so a condition on
+`http://` can never match in a function:
+
+- A rule that only redirects `http://` to `https://` becomes the viewer protocol policy. A path condition
+  on such a rule is widened to the whole domain, with a warning.
+- Another rule that needs an `http://` request is `NON_CONVERTIBLE`. If `http://` is one branch of an `or`,
+  the rest of the rule is converted and the branch is reported.
+
+The Cloudflare SSL mode decides the protocol to the origin: Off and Flexible give http on port 80, the other
+modes https on port 443. A Configuration Rule for the whole domain wins over the zone setting. An S3 website
+endpoint always gets http, because it has no https.
+
+### Hosts (2026-12-24)
+
+Every host test in a condition is evaluated against the DNS name of the distribution. The result is true or
+false for a normal name, and the test disappears. For a wildcard record such as `*.example.com`, a host with
+its own DNS record never reaches the wildcard, so a test for it is false there. A test that is true for some
+requests only stays in the condition and runs in the function. A setting for the whole
+distribution cannot do that, so it is `NON_CONVERTIBLE` there. An enabled rule that matches no converted
+domain is listed in the report.
 
 ## The core expression allowlist
 
@@ -185,7 +255,7 @@ Decisions of 2026-08-12 that narrowed the conversion scope. The code follows the
 | Custom Error inline body via CFF+KVS | → `NON_CONVERTIBLE`. Keep only native `custom_error_response` (status / `response_page_path` / remap). |
 | CORS credentials + wildcard-origin workaround | → `NON_CONVERTIBLE`. The Fetch/CORS standard forbids `Access-Control-Allow-Credentials: true` with `*` (browsers reject the response); CloudFront neither rejects nor fixes the combination, and the ~60-TLD wildcard substitution is not a faithful equivalent of an unconditional `*`+credentials rule. |
 | Broad Cloudflare dynamic-expression coverage | → Narrow to the core function allowlist above. Complex, edge, and hard-to-prove functions default to `NON_CONVERTIBLE`. |
-| Conditional cache-bypass forced-miss | → Keep the existing capability, but **freeze** its scope. Do not extend it into a general request-time cache simulator. |
+| Conditional cache-bypass forced-miss | → Keep the existing capability. **Changed on 2026-12-24:** it now also covers Cloudflare's default extension list and `cache: true` rules, because without them CloudFront cached private pages. It decides only whether a request may be cached. |
 | Geo `continent` / `is_in_european_union` | → **KEEP** as an explicit, documented tool feature. `EXACT` (with the geo-source caveat) for the seven real continents / EU membership, derived from `CloudFront-Viewer-Country` via a versioned, tested country→continent / country→EU KVS table. A deliberate exception to "native-only," justified because the derivation is provably exact given the country code. **`continent == "T1"` (Tor) → `NON_CONVERTIBLE`** (no CloudFront equivalent). EU/continent compliance targeting is a real customer requirement. |
 
 ## How this is enforced (implementation contract)

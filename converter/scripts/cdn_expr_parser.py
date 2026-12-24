@@ -17,6 +17,9 @@ import re
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
+from cdn_common import pattern_contains, patterns_overlap
+
+
 def _parse_in_set(raw):
     """Parse '{\"a\" \"b\" \"c\"}' or '{1.2.3.4 5.6.7.8}' into a list."""
     inner = raw.strip().strip("{}")
@@ -66,6 +69,14 @@ def _parse_full_uri_wildcard(pattern):
 # never drift apart (the ORP split-brain lesson). Lowercase: CFF header keys are
 # lowercased, and cache-policy header matching is case-insensitive.
 CACHE_BYPASS_HEADER = "x-cf-cache-bypass"
+
+# File extensions Cloudflare caches when no Cache Rule says anything
+# (developers.cloudflare.com/cache/concepts/default-cache-behavior, 2026-12). Everything else,
+# HTML and JSON included, always goes to the origin. /robots.txt is cached too.
+DEFAULT_CACHED_EXTENSIONS = (
+    "7z avi avif apk bin bmp bz2 class css csv doc docx dmg ejs eot eps exe flac gif gz ico iso "
+    "jar jpg jpeg js mid midi mkv mp3 mp4 ogg otf pdf pict pls png ppt pptx ps rar svg svgz swf "
+    "tar tif tiff ttf webm webp woff woff2 xls xlsx zip zst").split()
 
 # ── field → condition field mapping ──────────────────────────────────────────
 
@@ -163,7 +174,7 @@ FIELD_KVS_TRIGGERS = {
 }
 
 # Short field names (post CF_FIELD_MAP) that have NO CloudFront source and
-# cannot be evaluated in a CloudFront Function or Lambda@Edge. A rule (or the
+# cannot be evaluated in a CloudFront Function. A rule (or the
 # single header op) that references one of these — as a match condition field
 # or as an action value — is non-convertible and must be reported, not emitted
 # as a bare JS identifier (which would throw ReferenceError at runtime).
@@ -184,13 +195,13 @@ RESPONSE_ONLY_FIELDS = {
 
 
 def field_convertibility(cf_field, target="cff"):
-    """Classify a raw Cloudflare field name for CDN (CFF/Lambda) conversion.
+    """Classify a raw Cloudflare field name for CDN conversion.
 
     Returns (convertible: bool, reason: str). A field is non-convertible when
     Cloudflare exposes it but CloudFront has no way to source it at the edge
     (bot/WAF scores, TLS details, ray id, JWT claims, geo subdivisions, ...).
 
-    ``target`` is the phase the field is used in — "cff"/"lambda" mean
+    ``target`` is the phase the field is used in — "cff" means
     viewer-request (or a request-phase action value), "response" means
     viewer-response. A response-only field (http.response.code) is convertible
     only when target == "response"; used in a request-phase value it has no
@@ -208,17 +219,17 @@ def field_convertibility(cf_field, target="cff"):
 
 # ── single-condition parsers ─────────────────────────────────────────────────
 
+_REGEX_LITERAL_PATH = r'(/(?:[^()\[\]{}|+?*\\.^$]|\\[./-])+)'
+
+
 def _try_simple_regex_to_wildcard(regex_str):
-    """Convert trivial regex to wildcard. Returns wildcard string or None."""
-    # ^/literal-prefix/(.*)  → /literal-prefix/*
-    m = re.match(r'^\^(/[^()\[\]{}|+?*\\]+)/\(\.\*\)$', regex_str)
-    if m:
-        return m.group(1) + "/*"
-    # ^/literal$  → /literal (exact)
-    m = re.match(r'^\^(/[^()\[\]{}|+?*\\]+)\$$', regex_str)
-    if m:
-        return m.group(1)
-    return None
+    """Convert a regex that is only a literal path or path prefix to a (case-sensitive) wildcard
+    pattern, so that it can become a cache behavior. Returns None for every other regex."""
+    m = re.fullmatch(r'\^' + _REGEX_LITERAL_PATH + r'(?:\$|(?<=/)\(?\.\*\)?\$?)', regex_str)
+    if not m:
+        return None
+    literal = re.sub(r'\\(.)', r'\1', m.group(1))
+    return literal if regex_str[m.end(1):] == '$' else literal + '*'
 
 
 # ── top-level parser ─────────────────────────────────────────────────────────
@@ -293,6 +304,18 @@ def custom_orp_hash(headers):
     return hashlib.sha256(key.encode()).hexdigest()[:8]
 
 
+def s3_orp_id(headers):
+    """Terraform id of the policy that forwards ONLY `headers` (S3 origins). As above."""
+    return f"orp_s3_{custom_orp_hash(headers)}"
+
+
+def custom_orps(all_irs):
+    """The origin request policies that domains need for CloudFront-* headers:
+    {(headers, is_s3)}. One shared resource each."""
+    return {(tuple(orp_header_union(ir)), bool(b["origin"].get("s3_origin")))
+            for ir in all_irs if orp_header_union(ir) for b in ir["cache_behaviors"]}
+
+
 def extract_orp_headers(condition):
     """Extract required ORP headers from a parsed condition."""
     if condition is None:
@@ -343,196 +366,114 @@ def _collect_kvs(cond, triggers):
             triggers.add(t)
 
 
+def fold_condition(cond, known, on_dropped=None):
+    """Simplify a condition with what is already known about its leaves.
+
+    `known(leaf)` returns True or False when a leaf has the same value for every request, else None.
+    Returns True, False, or the condition that is left. `on_dropped` is called for each `or` that
+    loses a branch, with the simplified node, and returns the node to use."""
+    if not isinstance(cond, dict) or cond.get("always"):
+        return True if isinstance(cond, dict) else cond
+    logic = cond.get("logic")
+    if not logic:
+        value = known(cond)
+        return cond if value is None else value
+    if logic == "not":
+        item = fold_condition(cond["item"], known, on_dropped)
+        if isinstance(item, bool):
+            return not item
+        return cond if item is cond["item"] else {**cond, "item": item}
+    parts = [fold_condition(p, known, on_dropped) for p in cond["parts"]]
+    decides = logic == "or"
+    if any(p is decides for p in parts):
+        return decides
+    kept = [p for p in parts if not isinstance(p, bool)]
+    if not kept:
+        return not decides
+    if len(kept) == len(parts) and all(a is b for a, b in zip(kept, cond["parts"])):
+        return cond
+    out = kept[0] if len(kept) == 1 else {**cond, "parts": kept}
+    return on_dropped(out) if on_dropped and logic == "or" and len(kept) < len(parts) else out
+
+
 def extract_host_filter(condition, expression):
-    """Determine which distributions a rule applies to, as a HOST FILTER that
-    ``host_filter_applies(filter, hostname)`` evaluates against a CONCRETE
-    distribution hostname (one per proxied CNAME, from DNS).
-
-    Returns one of:
-      - None                          -> global (applies to every distribution)
-      - {"tree": <host-condition>}    -> evaluate the (host-only) condition tree
-                                         against each concrete hostname
-
-    Why a tree, not an include/exclude set: host values can carry a zone
-    wildcard (``*.example.com`` from a full_uri pattern or ``host in {*.x}``),
-    and abstract set intersect/union over wildcards is unsound — that produced
-    fail-opens and silent drops. Evaluating the tree against the REAL
-    distribution hostnames (via hostname_matches, which already handles
-    wildcards) sidesteps set algebra entirely: ``*.example.com`` simply matches
-    every real subdomain in the zone. The tree keeps ONLY host / full_uri leaves
-    (a non-host leaf like uri.path is dropped to "unconstrained"), so what
-    survives is purely the host scope. OR is expected to have been split into
-    independent rules upstream, but the evaluator handles it correctly anyway.
-    """
+    """The condition that rule_applies_to_domain tests against a hostname, or None when the rule
+    applies to every domain."""
     if condition is None:
-        # raw_expression -- scan the original expression for http.host
+        # unparseable: scan the text for http.host
         hosts = _scan_host_from_expression(expression)
-        return {"tree": _hosts_to_tree(hosts)} if hosts else None
-    if condition.get("always"):
-        return None  # global
-    tree = _host_scope_tree(condition)
-    return None if tree is None else {"tree": tree}
+        return {"field": "host", "op": "in", "value": hosts} if hosts else None
+    return None if condition.get("always") else condition
 
 
-# ── Host-scope tree ──────────────────────────────────────────────────────────
-# A pruned copy of the condition holding only the host-constraining parts
-# (host leaves, full_uri leaves — which bind host AND path atomically — and the
-# logic nodes joining them). Non-host leaves become None ("this branch imposes
-# no host constraint"). host_filter_applies() walks it against a concrete
-# hostname. None anywhere means "no host constraint from here" (global for that
-# subtree), combined per the surrounding logic.
+def fold_host(condition, hostname, own_records=()):
+    """fold_condition for the requests of ONE distribution. `hostname` is its DNS name. For a
+    wildcard record (`*.ex.com`) a host test can be true for some of its requests only, and then
+    stays in the condition. `own_records`: the zone's DNS names. Requests for a more specific record
+    never reach a wildcard."""
+    inside = [n for n in own_records if n != hostname and pattern_contains(hostname, n)]
+    return fold_condition(condition, lambda leaf: _host_leaf_value(leaf, hostname, inside))
 
 
-def _host_scope_tree(cond, negate=False):
-    """Build the host-scope tree from a condition, or None if it imposes no host
-    constraint (a rule with no host test applies to every distribution).
+def has_host_test(condition):
+    """True if a condition depends on the host name."""
+    return bool(condition) and (condition.get("field") in ("host", "full_uri")
+                                or any(has_host_test(c) for c in iter_condition_children(condition)))
 
-    INVARIANT: the pruned tree must never be MORE restrictive than the real
-    condition's host-satisfiability — it may say "applies" where the truth is
-    "no" (the rule runs on an extra distribution and the full condition gates it
-    out at request time: wasteful but correct), but must NEVER say "doesn't
-    apply" where the truth is "yes" (that silently drops the rule).
 
-    Dropping a non-host leaf must therefore always WIDEN the matched-host set.
-    That holds under positive (AND) polarity but NOT under negation: dropping B
-    from `not(A and B)` turns the real `not A or not B` (fires on host-of-A when
-    B is false) into `not A` (never fires there) — strictly narrower, a silent
-    drop. So `negate` is tracked; a non-host leaf reached under ODD negation
-    can't be dropped safely, and its enclosing negated subtree collapses to
-    "no host constraint" (None → applies everywhere, the safe/permissive side).
-    """
-    if not isinstance(cond, dict):
+def _host_leaf_value(leaf, hostname, inside=()):
+    field, op = leaf.get("field"), leaf.get("op", "")
+    negated = op.startswith("not_")
+    op = op[4:] if negated else op
+    if field == "full_uri" and leaf.get("host_pattern"):
+        # The host part can rule a match out. When it fits, the path still decides.
+        return negated if _host_matches(hostname, leaf["host_pattern"], True, inside=inside) is False else None
+    value = leaf.get("value")
+    if field == "full_uri" and op in ("eq", "in", "starts_with"):
+        hosts = [re.match(r"https?://([^/:?#]+)/", v) for v in (value if isinstance(value, list) else [value])
+                 if isinstance(v, str)]
+        fits = [not h or _host_matches(hostname, h[1], False, inside=inside) is not False for h in hosts]
+        return None if not fits or any(fits) else negated
+    if field != "host" or leaf.get("size_check"):
         return None
-    if "logic" in cond:
-        logic = cond["logic"]
-        if logic == "not":
-            inner = _host_scope_tree(cond.get("item"), not negate)
-            return None if inner is None else {"logic": "not", "item": inner}
-        kids_raw = cond.get("parts", [])
-        kids = [_host_scope_tree(p, negate) for p in kids_raw]
-        # A conjunct/disjunct dropped to None *because it held a non-host leaf*
-        # is the unsafe case — record it. (A branch that was None purely because
-        # it had no host test is a safe drop.)
-        dropped_nonhost = any(
-            k is None and _has_nonhost_leaf(p) for k, p in zip(kids, kids_raw))
-        # Under negation, AND/OR swap roles (De Morgan) for the DROP-SAFETY test
-        # only — the emitted node keeps the REAL operator so the evaluator (which
-        # applies the enclosing NOT itself) negates the true structure. Applying
-        # De Morgan to the output too would double-negate.
-        effective = ("or" if logic == "and" else "and") if negate else logic
-        if effective == "and":
-            # Effective-AND: dropping a non-host conjunct WIDENS the host set →
-            # safe. Keep the host-constraining children under the REAL operator.
-            kept = [k for k in kids if k is not None]
-            if not kept:
-                return None
-            if len(kept) == 1 and len(kids_raw) == 1:
-                return kept[0]
-            return {"logic": logic, "parts": kept}
-        # Effective-OR: if any branch imposes no host constraint (None), or a
-        # branch was dropped only because it contained a non-host leaf under this
-        # polarity, the disjunction can fire on any host → None (permissive-safe).
-        if not kids or any(k is None for k in kids) or dropped_nonhost:
+    if op == "ne":
+        op, negated = "eq", not negated
+    if op in ("eq", "in"):
+        values = value if op == "in" else [value]
+        if not isinstance(values, list):
             return None
-        return {"logic": logic, "parts": kids}
-    field = cond.get("field", "")
-    op = cond.get("op", "")
-    if field == "full_uri":
-        # full_uri binds host AND path atomically: it matches iff host~host_pattern
-        # AND path~path_pattern. As a HOST-scope constraint that only holds under
-        # POSITIVE polarity (host must match). Negated — `not(host~hp AND path~pp)`
-        # — it fires on hp too (whenever path≠pp), so it imposes NO sound host
-        # exclusion; drop to None (unconstrained → applies everywhere; the path
-        # exclusion is realized at behavior placement, not as a host filter).
-        # `op` already carries any inline `not_` (a flattened single leaf); an
-        # enclosing NOT node is captured by `negate`.
-        negated_here = negate ^ op.startswith("not_")
-        if negated_here:
+        results = [_host_matches(hostname, v, False, inside=inside) for v in values]
+    elif op in ("wildcard", "strict_wildcard"):
+        results = [_host_matches(hostname, value, True, inside=inside)]
+    elif op in ("contains", "starts_with", "ends_with"):
+        results = [_host_matches(hostname, value, False, before=op != "starts_with", after=op != "ends_with", inside=inside)]
+    elif op == "matches" and "*" not in hostname:
+        try:
+            results = [bool(re.search(value, hostname.lower()))]
+        except re.error:
             return None
-        leaf = dict(cond)
-        if op.startswith("not_"):  # normalize to the positive op for the evaluator
-            leaf["op"] = op[len("not_"):]
-        return leaf
-    if field == "host":
-        # A host leaf constrains the host; keep as-is (the evaluator honors its op
-        # and the surrounding NOT nodes).
-        return dict(cond)
-    return None  # non-host leaf: no host constraint
+    else:
+        return None
+    if True in results:
+        return not negated
+    return None if None in results else negated
 
 
-def _has_nonhost_leaf(cond):
-    """True if the condition subtree contains any non-host, non-full_uri leaf —
-    i.e. a leaf whose removal from the host-scope tree could change semantics."""
-    if not isinstance(cond, dict):
+def _host_matches(hostname, value, glob, before=False, after=False, inside=()):
+    """Whether the requests for DNS name `hostname` have a host that matches `value`: True (all),
+    False (none) or None (some). `before` and `after`: other text may surround the value."""
+    if not isinstance(value, str):
         return False
-    if "logic" in cond:
-        return any(_has_nonhost_leaf(c) for c in iter_condition_children(cond))
-    return cond.get("field") not in ("host", "full_uri")
-
-
-def _hosts_to_tree(hosts):
-    """Wrap a flat host list (from the raw-expression scan) as an OR of host-eq
-    leaves, so host_filter_applies can evaluate it uniformly."""
-    leaves = [{"field": "host", "op": "eq", "value": h} for h in hosts]
-    if len(leaves) == 1:
-        return leaves[0]
-    return {"logic": "or", "parts": leaves}
-
-
-def host_filter_applies(host_filter, hostname, host_matches):
-    """Evaluate a host filter (from extract_host_filter) against a concrete
-    distribution hostname. ``host_matches(hostname, pattern)`` is the caller's
-    wildcard-aware matcher (cdn-preprocess.hostname_matches). None filter =
-    global = applies. See rule_applies_to_domain for the wrapper used in-tree."""
-    if host_filter is None:
+    if not glob:
+        value = value.replace("*", "\0").replace("?", "\0")       # literal
+    elif "?" in value:
+        value = value.replace("?", "\0")
+    hostname, value = hostname.lower(), "*" * before + value.lower() + "*" * after
+    if pattern_contains(value, hostname):
         return True
-    return _eval_host_tree(host_filter["tree"], hostname, host_matches)
-
-
-def _eval_host_tree(node, hostname, host_matches):
-    """Boolean-evaluate a host-scope tree node against one concrete hostname."""
-    if "logic" in node:
-        logic = node["logic"]
-        if logic == "not":
-            return not _eval_host_tree(node["item"], hostname, host_matches)
-        if logic == "and":
-            return all(_eval_host_tree(p, hostname, host_matches) for p in node["parts"])
-        return any(_eval_host_tree(p, hostname, host_matches) for p in node["parts"])
-    field = node.get("field", "")
-    op = node.get("op", "")
-    if field == "full_uri":
-        # Only POSITIVE full_uri leaves reach the tree (_host_scope_tree drops a
-        # negated full_uri to None, since negating host∧path imposes no sound
-        # host exclusion). For the host-scope decision, test only the host part
-        # (host_pattern); the path part is applied at behavior placement.
-        hp = node.get("host_pattern")
-        if not hp:
-            return True  # no host pinned -> unconstrained
-        return host_matches(hostname, hp)
-    if field == "host":
-        return _eval_host_leaf(op, node.get("value"), hostname, host_matches)
-    return True  # non-host leaf: no host constraint -> matches
-
-
-def _eval_host_leaf(op, val, hostname, host_matches):
-    """Evaluate a single host leaf against a concrete hostname."""
-    if op == "eq":
-        return isinstance(val, str) and host_matches(hostname, val)
-    if op == "in":
-        return isinstance(val, list) and any(host_matches(hostname, v) for v in val)
-    if op in ("ne", "not_eq"):
-        return not (isinstance(val, str) and host_matches(hostname, val))
-    if op == "not_in":
-        return not (isinstance(val, list) and any(host_matches(hostname, v) for v in val))
-    if op == "not_ne":  # double negation: not(host ne x) == host eq x
-        return isinstance(val, str) and host_matches(hostname, val)
-    if op in ("wildcard", "strict_wildcard"):
-        return isinstance(val, str) and host_matches(hostname, val)
-    if op in ("not_wildcard",):
-        return not (isinstance(val, str) and host_matches(hostname, val))
-    # in_list / contains / unknown: can't pin to a host set -> no constraint
-    # (the processor rejects a named $list separately). Applies (global-ish).
-    return True
+    if any(pattern_contains(n.lower(), value) for n in inside):
+        return False        # only hosts with a DNS record of their own
+    return None if patterns_overlap(value, hostname) else False
 
 
 # Host-leaf ops the ROUTER consumes to scope a rule to distributions. A leaf
@@ -675,6 +616,15 @@ _FUNC_OPS = {"starts_with", "ends_with", "lower", "upper", "len"}
 _RE_FIELD_SUBSCRIPT = re.compile(r'\[\s*"(?:[^"\\]|\\.)*"\s*\](?:\[\*\])?')
 
 
+_RE_ESCAPE = re.compile(r'\\(?:(["\\])|x([0-9A-Fa-f]{2}))')
+
+
+def _unescape(text):
+    """The value of a "quoted" string: \\" \\\\ and \\xHH are escapes. Another backslash stays, so
+    that a regex such as "\\/" or "\\d" keeps its meaning. Raw strings (r"...") have no escapes."""
+    return _RE_ESCAPE.sub(lambda m: m[1] or chr(int(m[2], 16)), text)
+
+
 def _tokenize_cdn(expr):
     tokens = []
     i = 0
@@ -714,7 +664,7 @@ def _tokenize_cdn(expr):
                     i += 2
                 else:
                     i += 1
-            val = expr[start:i]
+            val = expr[start:i] if raw else _unescape(expr[start:i])
             if i < n:
                 i += 1
             tokens.append(_Token(_TT_STRING, val, pos))
@@ -935,8 +885,8 @@ class _CDNParser:
         if op == "matches":
             value = self._read_value()
             wc = _try_simple_regex_to_wildcard(value)
-            if wc:
-                return {"field": mapped, "op": "wildcard", "value": wc, **extra}
+            if wc and mapped != "full_uri":
+                return {"field": mapped, "op": "strict_wildcard", "value": wc, **extra}
             return {"field": mapped, "op": "matches", "value": value, **extra}
 
         # Standard comparison: eq, ne, contains, gt, lt, ge, le
@@ -1785,10 +1735,14 @@ VIEWER_OP_CONTRACTS = {
     "origin_override": {
         "phase": "request",
         "optional": {"origin_host": _is_nonempty_str, "host_header": _is_nonempty_str,
-                     "origin_port": _is_tcp_port, "sni": _is_nonempty_str},
+                     "origin_port": _is_tcp_port, "sni": _is_nonempty_str,
+                     "origin_protocol": lambda v: v in ("http", "https")},
         "require_one": ("origin_host", "host_header", "origin_port", "sni"),
     },
+    # The two values of a Cache Rule's `cache` setting. All of them end up in ONE block of the
+    # viewer-request function (cdn-generate-js _cache_decision_lines), last match wins.
     "cache_bypass": {"phase": "request"},
+    "cache_eligible": {"phase": "request"},
     # bulk_redirect is KVS-driven (a fixed template block, not per-op codegen); entry_count is a
     # descriptive count of the KVS entries it serves.
     "bulk_redirect": {"phase": "request", "optional": {"entry_count": _is_nonneg_int}},
@@ -2416,7 +2370,7 @@ def condition_unmappable_fields(cond, target="cff"):
     unknown ones, so we check both forms against the convertibility rules.
 
     ``target`` is the phase the condition is evaluated in. A response-only field
-    (response_code) in a request-phase condition ("cff"/"lambda") is unmappable
+    (response_code) in a request-phase condition ("cff") is unmappable
     — matching the generator, which would otherwise dead-code it to if(false)
     with no non_convertible report.
     """
