@@ -23,7 +23,7 @@ from pathlib import Path
 
 # Add scripts dir to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
-from cdn_expr_parser import (parse_expression_full,
+from cdn_expr_parser import (parse_expression_full, parse_set_cookie,
                              dynamic_expression_result_type, validate_lowered_value,
                              validate_viewer_op,
                              CF_FIELD_MAP, iter_condition_children,
@@ -89,8 +89,8 @@ ALWAYS_AVAILABLE = {
 # CFF field → JS accessor mapping (viewer-request)
 CFF_ACCESSORS = {
     "uri.path": "request.uri",
-    "uri": "_uri()",             # path and query
-    "uri.query": "_qs(request.querystring)",
+    "uri": "_uri(request)",             # path and query
+    "uri.query": "_qs(request)",
     "uri.path.extension": "_ext(request.uri)",
     "host": "request.headers.host.value",
     "method": "request.method",
@@ -359,8 +359,10 @@ def _condition_to_js(cond, target="cff", indent=2):
         base_op = op[4:]
 
     # A field that is missing (a header the visitor didn't send) is "not equal" to every value.
-    # `not eq` handles that below: missing or different.
-    if base_op == "ne" and _needs_check(field) and not cond.get("size_check"):
+    # `not eq` handles that below: missing or different. any() is not the same: `any(x ne 1)` needs
+    # one value that differs, `not any(x eq 1)` needs all of them to.
+    if (base_op == "ne" and _needs_check(field) and not cond.get("size_check")
+            and cond.get("element") != "any"):
         base_op, negated = "eq", not negated
 
     # Special: full_uri wildcard with host/path split
@@ -386,9 +388,10 @@ def _condition_to_js(cond, target="cff", indent=2):
     # Special: a named cookie / header / query-string arg
     # (http.request.cookies["n"] / .headers["n"] / .uri.args["n"]). CFF exposes
     # each as a Map keyed by name: request.cookies / request.headers /
-    # request.querystring, values `{value, multiValue}`. Two leaf forms:
+    # request.querystring, values `{value, multiValue}`. The leaf forms:
     #   existence (value is True)      → `map['n'] !== undefined`
     #   scalar value (eq/ne/contains…) → existence-guarded op on `map['n'].value`
+    #   element "first" / "any"        → the op on the first value / on any value
     # Header names are lowercased (CFF header keys are ASCII-lowercase); cookie
     # and arg names are used as-is. Handled before the generic accessor path.
     if field in _INDEXED_NAMED_FIELDS:
@@ -398,6 +401,20 @@ def _condition_to_js(cond, target="cff", indent=2):
         entry = f"{base}[{js_string(name)}]"
         if value is True:  # existence form
             return f"{entry} === undefined" if negated else f"{entry} !== undefined"
+        element = cond.get("element")
+        if element:
+            var = f"({entry}.multiValue || [{entry}])[0].value" if element == "first" else "v.value"
+            js_cond = _op_to_js(_apply_leaf_modifiers(var, cond), base_op, value, field)
+            if js_cond is _NEVER:
+                return _NEVER
+            if element == "any":
+                js_cond = f"({entry}.multiValue || [{entry}]).some(v => {js_cond})"
+            # A missing value is only ever "not equal" on Cloudflare.
+            if element == "first" and base_op == "ne":
+                js_cond = f"({entry} === undefined || {js_cond})"
+            else:
+                js_cond = f"({entry} !== undefined && {js_cond})"
+            return f"!{js_cond}" if negated else js_cond
         # len(indexed field): a cookies/headers/uri.args value is a Map<Array<String>>
         # in Cloudflare, so `len(...)` is the NUMBER OF ELEMENTS (how many times the
         # name appears), NOT the string length of a value — verified against CF docs
@@ -592,6 +609,8 @@ def _dyn_field_to_js(cf_field, target="cff"):
     # full_uri has no single accessor but IS convertible via reconstruction.
     if mapped == "full_uri":
         return _full_uri_accessor(target)
+    if mapped == "cookie":
+        return _cookie_str_accessor(target)
     if not _field_is_mappable(mapped, target):
         print(f"  WARN: unmappable field in expression, dropping: {cf_field}", file=sys.stderr)
         return f"'' /* WARNING: no CloudFront source for {cf_field} */"
@@ -881,7 +900,7 @@ def _generate_op_js(op, target="cff", indent="  ", collect=False):
             start = (f"let _loc = {target_url}.split('?')[0]; " if fixed else
                      f"let _t = {target_url}.split('#'), _loc = _t[0].split('?')[0]; ")
             end = "" if fixed else "if (_t[1]) { _loc += '#' + _t[1]; } "
-            body = (f"{start}let _q = _qs(request.querystring); if (_q) {{ _loc += '?' + _q; }} {end}"
+            body = (f"{start}let _q = _qs(request); if (_q) {{ _loc += '?' + _q; }} {end}"
                     f"return {{statusCode: {status}, headers: {{location: {{value: _loc}}}}}};")
         else:
             body = f"return {{statusCode: {status}, headers: {{location: {{value: {target_url}}}}}}};"
@@ -894,14 +913,13 @@ def _generate_op_js(op, target="cff", indent="  ", collect=False):
         stmts = []
         # Render ONLY stored LoweredValues (round-26). Path: set request.uri. Query: the
         # clear-vs-set decision is carried ON the LoweredValue's empty_behavior — clear_query →
-        # `request.querystring = {}` (the AWS-confirmed CFF clear idiom, NOT '' which is
-        # Lambda@Edge); otherwise assign the rendered value. No raw-string re-parse, no separate
+        # `request.querystring = ''` (works on CloudFront, tested); otherwise assign the rendered value. No raw-string re-parse, no separate
         # param — the generator branches on the value it was handed.
         if "path_lowered" in params:
             stmts.append(f"{'_nu' if collect else 'request.uri'} = {render_lowered(params['path_lowered'], 'rewrite path', SLOT_REWRITE_PATH, target)};")
         query_lowered = params.get("query_lowered")
         if isinstance(query_lowered, dict) and query_lowered.get("empty_behavior") == "clear_query":
-            stmts.append("_nq = '';" if collect else "request.querystring = {};")
+            stmts.append("_nq = '';" if collect else "request.querystring = '';")
         elif "query_lowered" in params:
             stmts.append(f"{'_nq' if collect else 'request.querystring'} = "
                          f"{render_lowered(query_lowered, 'rewrite query', SLOT_REWRITE_QUERY, target)};")
@@ -957,6 +975,12 @@ def _generate_op_js(op, target="cff", indent="  ", collect=False):
 
     elif op_type in ("set_request_header", "set_response_header", "set_header"):
         name = params.get("name", "").lower()
+        if name == "set-cookie":
+            # Setting the header replaces all cookies of the response.
+            cookie, value, attributes = parse_set_cookie(params["value_lowered"]["value"])
+            attributes = f", attributes: {js_string(attributes)}" if attributes else ""
+            body = f"response.cookies = {{{js_string(cookie)}: {{value: {js_string(value)}{attributes}}}}};"
+            return [f"{indent}if ({cond_js}) {{ {body} }}" if cond_js else f"{indent}{body}"]
         header_obj = "response.headers" if "response" in op_type else "request.headers"
         key = js_string(name)
         # Render ONLY the stored LoweredValue (round-26) — no raw-string re-parse. FATAL if a
@@ -992,6 +1016,11 @@ def _generate_op_js(op, target="cff", indent="  ", collect=False):
 
     elif op_type in ("remove_request_header", "remove_response_header", "remove_header"):
         name = params.get("name", "").lower()
+        if name in ("cookie", "set-cookie"):
+            # Cookies aren't in `headers`. The request's cookies are removed at the end of the
+            # function, because later rules still look at them (generate_viewer_request_js).
+            body = "response.cookies = {};" if name == "set-cookie" else "_noCookies = true;"
+            return [f"{indent}if ({cond_js}) {{ {body} }}" if cond_js else f"{indent}{body}"]
         header_obj = "response.headers" if "response" in op_type else "request.headers"
         key = js_string(name)
         body = f"_h[{key}] = null;" if collect else f"delete {header_obj}[{key}];"
@@ -1060,7 +1089,7 @@ def _section_lines(ops, target, names):
 _REWRITES, _ORIGINS, _HEADERS = "_nu, _nq", "_o = {}", "_h = {}"
 _APPLY_COLLECTED = {
     _REWRITES: ["  if (_nu !== undefined) { request.uri = _nu; }",
-                "  if (_nq !== undefined) { request.querystring = _nq === '' ? {} : _nq; }"],
+                "  if (_nq !== undefined) { request.querystring = _nq; }"],
     _ORIGINS: ["  if (Object.keys(_o).length) { cf.updateRequestOrigin(_o); }"],
     _HEADERS: ["  for (const k in _h) {",
                "    if (_h[k] === null) { delete headers[k]; } else { headers[k] = _h[k]; }",
@@ -1089,28 +1118,13 @@ def _cache_decision_lines(cache_ops, target):
     return lines
 
 
-def _qs_helper_lines(indent="  "):
-    """The `_qs` helper that rebuilds CFF's parsed querystring object into a raw
-    string. Shared by the viewer-request and viewer-response handlers (a
-    uri.query condition renders `_qs(request.querystring)` in either)."""
-    # Inner `for` loop, not `.forEach(function(){})`: a function defined inside
-    # the `for (var k in q)` loop that closes over `p`/`k` trips the CloudFront
-    # console linter ("functions declared within loops... confusing semantics").
-    # A plain nested loop has no closure and no warning.
-    return [
-        f"{indent}function _qs(q) {{",
-        f"{indent}  if (typeof q === 'string') {{ return q; }}",   # set by a rewrite
-        f"{indent}  var p = [];",
-        f"{indent}  for (var k in q) {{",
-        f"{indent}    if (q[k].multiValue) {{",
-        f"{indent}      for (var i = 0; i < q[k].multiValue.length; i++) {{ p.push(k + '=' + q[k].multiValue[i].value); }}",
-        f"{indent}    }} else {{",
-        f"{indent}      p.push(k + '=' + q[k].value);",
-        f"{indent}    }}",
-        f"{indent}  }}",
-        f"{indent}  return p.join('&');",
-        f"{indent}}}",
-    ]
+_QS_HELPER = [
+    # http.request.uri.query. `querystring` is an object without the original order, and it
+    # doesn't tell `?a` from `?a=`. A rewrite sets it to a string.
+    "  function _qs(r) {",
+    "    return typeof r.querystring === 'string' ? r.querystring : r.rawQueryString() || '';",
+    "  }",
+]
 
 
 _EXT_HELPER = [
@@ -1125,21 +1139,27 @@ _EXT_HELPER = [
 
 _URI_HELPER = [
     # http.request.uri: path and query
-    "  function _uri() {",
-    "    const q = _qs(request.querystring);",
-    "    return q ? request.uri + '?' + q : request.uri;",
+    "  function _uri(r) {",
+    "    const q = _qs(r);",
+    "    return q ? r.uri + '?' + q : r.uri;",
     "  }",
 ]
 
 
 def _add_helpers(lines):
-    """Insert the helpers that the body calls, after the line that declares `request`."""
+    """Insert the helpers that the body calls, after the line that declares `request`.
+
+    A helper gets everything it needs as an argument. If it uses a variable of the handler and the
+    handler also has an `await`, CloudFront fails every request with "ReferenceError: cannot access
+    variable before initialization" (tested, node runs the same code without an error)."""
     body = "\n".join(lines)
-    helpers = _URI_HELPER if "_uri()" in body else []
+    helpers = _URI_HELPER if "_uri(" in body else []
     if helpers or "_qs(" in body:
-        helpers = _qs_helper_lines() + helpers
+        helpers = _QS_HELPER + helpers
     if "_ext(" in body:
         helpers = helpers + _EXT_HELPER
+    if "_cookieStr(" in body:
+        helpers = helpers + _cookie_str_helper_lines()
     at = lines.index("  const request = event.request;") + 1
     return lines[:at] + helpers + lines[at:]
 
@@ -1147,23 +1167,17 @@ def _add_helpers(lines):
 # A rewrite writes the query as a string. Rules on http.request.uri.args["x"] in later phases
 # need the parsed form.
 _PARSE_QUERY = [
-    "  if (typeof request.querystring === 'string') {",
+    "  let _args = request.querystring;",
+    "  if (typeof _args === 'string') {",
     "    const parsed = {};",
-    "    request.querystring.split('&').forEach(part => {",
+    "    _args.split('&').forEach(part => {",
     "      const i = part.indexOf('=');",
     "      const k = i < 0 ? part : part.slice(0, i), v = {value: i < 0 ? '' : part.slice(i + 1)};",
     "      if (!parsed[k]) { parsed[k] = v; } else { (parsed[k].multiValue = parsed[k].multiValue || [{value: parsed[k].value}]).push(v); }",
     "    });",
-    "    request.querystring = parsed;",
+    "    _args = parsed;",
     "  }",
 ]
-
-
-def _needs_cookie_str_helper(all_ops):
-    """True if any op condition references http.cookie (the whole-Cookie-string
-    field), which renders as _cookieStr(request.cookies). Only that field needs
-    the helper — cookie_named existence uses a direct map lookup, no helper."""
-    return any(_cond_has_field(op.get("condition"), ("cookie",)) for op in all_ops)
 
 
 def _cookie_str_helper_lines(indent="  "):
@@ -1294,7 +1308,7 @@ def _generate_bulk_redirect_block(indent="  "):
         f"{indent}  const sc = parseInt(pts[0], 10);",
         f"{indent}  let tgt = pts.slice(2).join('|');",
         f"{indent}  if (pts[1] === '1') {{",   # keep the query: it replaces the target's
-        f"{indent}    const qs = _qs(request.querystring);",
+        f"{indent}    const qs = _qs(request);",
         f"{indent}    const t = tgt.split('#');",
         f"{indent}    tgt = t[0].split('?')[0] + (qs ? '?' + qs : '') + (t[1] ? '#' + t[1] : '');",
         f"{indent}  }}",
@@ -1359,11 +1373,6 @@ def generate_viewer_request_js(ir, target="cff"):
     # Collect all viewer_request_ops across behaviors (already gathered above)
     all_ops = request_ops
 
-    # _cookieStr helper — rebuilds http.cookie (whole Cookie string) from the
-    # parsed request.cookies map.
-    if target == "cff" and _needs_cookie_str_helper(all_ops):
-        lines.extend(_cookie_str_helper_lines())
-
     # Continent/EU preamble
     if _has_continent_or_eu(all_ops):
         lines.extend(_generate_continent_preamble(all_ops))
@@ -1379,20 +1388,30 @@ def generate_viewer_request_js(ir, target="cff"):
     # Sections follow Cloudflare's phase order.
     for op in redirects:
         lines.extend(_generate_op_js(op, target))
+    parsed_from = None
     if rewrites:
         lines.extend(_section_lines(rewrites, target, _REWRITES))
         if any("query_lowered" in o.get("params", {}) for o in rewrites) and any(
                 _cond_has_field(o.get("condition"), ("arg_named",)) for o in origins + headers + cache):
             lines.extend(_PARSE_QUERY)
+            parsed_from = len(lines)
     if origins:
         lines.extend(_section_lines(origins, target, _ORIGINS))
     if bulk:
         lines.extend(_generate_bulk_redirect_block())
+    drop_cookies = any(o["params"].get("name", "").lower() == "cookie" for o in headers)
+    if drop_cookies:
+        lines.append("  let _noCookies = false;")
     if headers:
         lines.extend(l.replace("headers[k]", "request.headers[k]")
                      for l in _section_lines(headers, target, _HEADERS))
+    if drop_cookies:
+        # After all header rules, which see the original cookies. Cache Rules run later and don't.
+        lines.append("  if (_noCookies) { request.cookies = {}; }")
     if decide_cache:
         lines.extend(_cache_decision_lines(cache, target))
+    if parsed_from:
+        lines[parsed_from:] = [l.replace("request.querystring[", "_args[") for l in lines[parsed_from:]]
 
     lines.append("  return request;")
     lines.append("}")
@@ -1426,11 +1445,6 @@ def generate_viewer_response_js(ir):
     # (AWS-confirmed), so expose it under the same `request` name the accessors
     # and preamble use.
     lines.append("  const request = event.request;")
-
-    # _cookieStr helper — a http.cookie condition on a response op rebuilds the
-    # Cookie string from event.request.cookies (viewer-response is CFF).
-    if _needs_cookie_str_helper(all_ops):
-        lines.extend(_cookie_str_helper_lines())
 
     # Continent/EU preamble — same KVS-backed country lookup as viewer-request
     # (KVS reads work in viewer-response). Without it, a continent/is_eu
@@ -1927,11 +1941,7 @@ def _write_domain_functions_tf(san, config, ir, domain_dir, kvs_is_shared=False,
         op for beh in ir.get("cache_behaviors", [])
         for op in beh.get("viewer_request_ops", [])
     ])
-    resp_uses_kvs = any(
-        _op_uses_kvs(op)
-        for beh in ir.get("cache_behaviors", [])
-        for op in beh.get("viewer_response_ops", [])
-    )
+    resp_uses_kvs = any(_op_uses_kvs(op) for op in _ops_in_source_order(ir, "viewer_response_ops"))
 
     lines = []
     w = lines.append

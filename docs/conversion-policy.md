@@ -87,12 +87,46 @@ before 2026-12-24. The report then says that they were not read.
 | **Configuration Rules** | Only the two settings the processor maps: the protocol to the origin (from the `ssl` mode, see [Protocols](#protocols-2026-12-24)) and minimum TLS version (`min_tls_version`). Every minimum TLS value becomes `TLSv1.2_2021` by design. It counts as `EXACT`, but any other source value than 1.2 gets a warning: 1.0 and 1.1 are raised, 1.3 is lowered. | Everything else: `always_use_https`, HTTP-version toggles, `email_obfuscation`, `browser_check`, `rocket_loader`, `mirage`, `polish`, `hotlink_protection`, `security_level`, `opportunistic_encryption`, `server_side_excludes`, `minify`, etc. |
 | **Origin Rules** | CFF `updateRequestOrigin` with `host` / `host_header` / `port` / `sni` (the SSL mode decides the protocol, or the port if the mode is unknown), or an independent cache behavior. All origin rules that match a request go into one `updateRequestOrigin` call, because a second call clears the first. A Host override to the S3 bucket that is already the origin is dropped as unnecessary. On an S3 site, a rule that sends one or more paths to a non-S3 host makes that host the origin of their behaviors. | Non-path scope, an override CloudFront cannot represent, an override from an S3 origin to another bucket, or one to a non-S3 host on a condition other than the path. |
 | **Cache Rules** | Cache policy on a path-pattern behavior (TTL, cache key). Scope must reduce to a single CloudFront path pattern (`*` `?` only). `cache: true` / `cache: false` on a condition that is not a path → the cache decision in the CFF (see [Default caching](#default-caching-2026-12-24)). | Regex / multi-field / negated-path scope; `status_code_ttl`; `serve_stale`; `origin_error_page_passthru`; `cache_reserve`; `read_timeout`; respect-origin after a TTL override; `browser_ttl` reset; any `ip.src` condition. |
-| **Request Header Transform** | CFF viewer-request + ORP. `set` / `remove` of a writable header with a core-allowlist value. | `add` / append (both phases, see below); disallowed/read-only headers; dynamic value using a non-core function or field. |
-| **Response Header Transform** | Static security headers (HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Content-Security-Policy, X-XSS-Protection) via Response Headers Policy. CFF viewer-response `set`/`remove` is **`LOSSY`** (a viewer-response function does not run on origin 4xx/5xx, custom-error, or WAF-blocked responses). | `add` / append duplicate; CORS credentials + wildcard (see [Scope-reset decisions](#scope-reset-decisions-2026-08-12)); a header with no RHP field that is not exactly preservable (e.g. Permissions-Policy). |
+| **Request Header Transform** | CFF viewer-request + ORP. `set` / `remove` of a writable header with a core-allowlist value. Removing `Cookie` clears `request.cookies` after all header rules, so the other header rules still see the cookies and the Cache Rules don't. | `add` / append (both phases, see below); disallowed/read-only headers; setting `Cookie`, which Cloudflare doesn't allow either; dynamic value using a non-core function or field. |
+| **Response Header Transform** | `remove`, and `set` with a fixed value, on all requests or on paths → Response Headers Policy. It also applies to error responses. Any other condition, a dynamic value, a CORS header, or a value the policy rejects (empty, not ASCII, longer than 1,783 characters) → CFF viewer-response, **`LOSSY`** (the function does not run on origin 4xx/5xx, custom-error, or WAF-blocked responses). Setting `Set-Cookie` to a fixed `name=value; attributes` replaces all cookies of the response, in the CFF. See [Response headers](#response-headers-2026-12-24). | `add` / append duplicate; CORS credentials + wildcard (see [Scope-reset decisions](#scope-reset-decisions-2026-08-12)); a security header (HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Content-Security-Policy, X-XSS-Protection) with a fixed value on a condition that is not a path, or with a value the policy can't express; `Set-Cookie` with a dynamic value. |
 | **Custom Error Rules** | Native `custom_error_response` only: supported status codes (400, 403, 404, 405, 414, 416, 500–504) with `response_page_path` / response-code remap. | Inline body (see [Scope-reset decisions](#scope-reset-decisions-2026-08-12)); response-phase condition; dynamic headers/logic; unsupported status code. |
 | **Compression Rules** | Cache policy `enable_gzip` / `enable_brotli`. | Scope CloudFront cannot express; any `ip.src` condition. |
-| **Managed Transforms** | Only `True-Client-IP` and the security headers, without `Expect-CT`, which browsers no longer use. | Every other managed transform (Cloudflare-specific). |
+| **Managed Transforms** | `True-Client-IP`, the removal of `X-Powered-By`, and the security headers without `Expect-CT`, which browsers no longer use. | Every other managed transform (Cloudflare-specific). |
 | **Cloud Connector Rules** | An independent behavior selected by path pattern. | Any non-path condition (behaviors select on path only). |
+
+### Response headers (2026-12-24)
+
+CloudFront applies the response headers policy first and the viewer-response function after it (tested). The
+converter uses the policy where it can, because a viewer-response function doesn't run when the origin
+answers with 400 or higher.
+
+- If several rules change the same header, the last one wins. A rule moves from the policy to the function
+  when the function already changes this header in an earlier rule.
+- A rule also moves to the function when its path crosses the path of another behavior, for example `*.js`
+  and `/api/*`. The policy would then cover only some of its requests. A security header with a fixed value
+  doesn't move. It is reported for the behaviors it can't cover.
+- A rule for a path moves to the function when a rewrite can bring requests to this path or away from it, for
+  example `/` → `/index.html`. CloudFront selects the policy by the path before the rewrite, Cloudflare
+  applies the rule to the path after it.
+- A path test that ignores upper and lower case stays in the function, because path patterns are
+  case-sensitive.
+- When the policy removes `Server` or `Date`, CloudFront adds its own.
+
+### Cookies of cached responses (2026-12-24)
+
+Cloudflare doesn't cache a response with `Set-Cookie`. If a Cache Rule sets the edge TTL, it removes the cookie
+and caches the response. CloudFront stores the cookie and sends it to every visitor who gets the cached
+response, even with a minimum TTL of 0 (tested). **The converter doesn't remove cookies.** The report lists the
+rules, paths and domains where this can happen as the first risk, because only the owner knows if the origin
+sets cookies there. A cookie that was removed by mistake would break logins without any message.
+
+The fix belongs to the origin. Tested on CloudFront:
+
+| Response of the origin | TTL 0 / 7,200 / 31,536,000 | Fixed edge TTL |
+|---|---|---|
+| No `Cache-Control`, or `max-age=600` | Cached with the cookie | Cached with the cookie |
+| `no-cache="Set-Cookie"`, alone or with `max-age` | Cached without the cookie | Cached without the cookie |
+| `private`, `no-store` or `no-cache` | Not cached | Cached with the cookie |
 
 ### Default caching (2026-12-24)
 
@@ -199,8 +233,9 @@ Conditions and dynamic values convert **only** when built entirely from this all
   themselves NC (use AWS WAF). A bare `ip.src eq/ne/contains` is NC.
 - **Float values, and numeric or otherwise non-string sets.**
 - **The function long tail**: `split`, `join`, `sha256`/`sha1`/`md5`/`hmac`, `decode_base64`/`encode_base64`,
-  `url_decode`/`url_encode`, `to_string`, `len`, `substring`, `lookup_json_string`/`lookup_json_integer`,
-  `remove_query_args`, `remove_bytes`, `uuidv4`, `any`/`all` (multi-value).
+  `url_decode`/`url_encode`, `to_string`, `substring`, `lookup_json_string`/`lookup_json_integer`,
+  `remove_query_args`, `remove_bytes`, `uuidv4`, `all`. `len` and `any` convert in conditions, not in
+  values: `len(field)`, and `any(...)` around one comparison of a named header, cookie or query argument.
 
 **Rationale.** Across the example configurations the pipeline reads, only `concat`, `regex_replace`,
 `wildcard_replace`, `starts_with`, `ends_with` and the string/boolean fields above actually occur. The
@@ -239,7 +274,7 @@ by the pipeline (they appear in the ignored-feature report); a few are read but 
 | Ciphers / TLS 1.3 / Zero RTT / Opportunistic Encryption | Mostly abandon | Keep only the CloudFront-expressible minimum protocol version; do not guess the rest. |
 | WebSockets / IPv6 / HTTP2 / HTTP3 | Convert only where a CloudFront native switch is clearly equivalent | Otherwise report for manual confirmation. |
 | URL Normalization | Generate nothing | CloudFront already normalizes per RFC 3986; note in report. |
-| Managed Transforms (except True-Client-IP + explicit security headers) | Abandon | Cloudflare-proprietary. |
+| Managed Transforms (except True-Client-IP, the removal of X-Powered-By and the security headers) | Abandon | Cloudflare-proprietary. |
 | Custom Pages | Abandon auto-migration | Not a CloudFront `custom_error_response`; user must host the page on an origin. |
 | WAF Managed Rules | Do not port the Cloudflare rules themselves | Use AWS managed rule groups; confirm manually. |
 | WAF `$cf.*` managed lists | Abandon direct conversion | Cloudflare intelligence is not exportable. |

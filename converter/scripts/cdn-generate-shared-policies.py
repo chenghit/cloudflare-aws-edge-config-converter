@@ -13,7 +13,7 @@ import json, sys, os, glob
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdn_expr_parser import custom_orp_hash, custom_orps, s3_orp_id
-from cdn_rhp_capabilities import SECURITY_CAPABILITIES
+from cdn_rhp_capabilities import SECURITY_CAPABILITIES, hcl_string_literal
 
 
 def hcl_id(pid):
@@ -317,8 +317,8 @@ def gen_rhp(pid, config):
         for ch in custom:
             op = ch.get("operation", "set")
             w(f'    items {{')
-            w(f'      header   = "{ch["name"]}"')
-            w(f'      value    = "{ch.get("value", "")}"')
+            w(f'      header   = "{hcl_string_literal(ch["name"])}"')
+            w(f'      value    = "{hcl_string_literal(ch.get("value", ""))}"')
             w(f'      override = {"true" if op == "set" else "false"}')
             w(f'    }}')
         w('  }')

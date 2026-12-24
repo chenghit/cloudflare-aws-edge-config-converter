@@ -6,7 +6,8 @@ Usage:
 
 Exit codes: 0 = all OK, 1 = partial failure, 2 = total failure.
 """
-import json, sys, os, re, glob as globmod, copy
+import json, sys, os, re, glob as globmod, copy, hashlib
+from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdn_expr_parser import (
@@ -15,14 +16,15 @@ from cdn_expr_parser import (
     iter_condition_children, fold_host, has_host_test,
     CACHE_BYPASS_HEADER,
     lower_literal_value, lower_dynamic_value, validate_viewer_op,
-    LOWERED_EMPTY_DELETE_HEADER, VIEWER_RESPONSE_GAP_REASON,
+    LOWERED_EMPTY_DELETE_HEADER, VIEWER_RESPONSE_GAP_REASON, rhp_can_change,
     VIEWER_OP_CONTRACTS, VIEWER_OP_CONTRACT_NOT_GENERIC_WIRED,
 )
 from cdn_rhp_capabilities import (
-    canonical_header as _canonical_rhp_header, security_capability,
+    canonical_header as _canonical_rhp_header, is_static_cors_header, security_capability,
 )
 from cdn_common import (clear_summary, emit_result, derive_cert_domain,
                         pattern_contains, patterns_overlap, op_runs_on_behavior,
+                        path_rewrites, rewrite_target_pattern,
                         _bad_source_key)
 from cdn_rule_processors import (
     process_redirect_rule, process_rewrite_rule, process_config_rule,
@@ -420,10 +422,19 @@ def sanitize_hostname(hostname):
     return hostname.replace("*", "wildcard").replace(".", "_").replace("-", "_")
 
 
+def _unique_names(hostnames):
+    """{hostname: folder and Terraform name}. a-b.ex.com and a.b.ex.com both become a_b_ex_com. The
+    name with a dash then gets a hash, so the other one keeps its name when a domain is added."""
+    names = {h: sanitize_hostname(h) for h in hostnames}
+    clash = {n for n, count in Counter(names.values()).items() if count > 1}
+    return {h: f"{n}_{hashlib.sha256(h.encode()).hexdigest()[:6]}"
+            if n in clash and ("-" in h or "_" in h or "wildcard" in h) else n for h, n in names.items()}
+
+
 def make_empty_ir(domain_config):
     """Create empty IR structure for a domain."""
     hostname = domain_config["hostname"]
-    sanitized = sanitize_hostname(hostname)
+    sanitized = domain_config.get("sanitized_name") or sanitize_hostname(hostname)
     return {
         "metadata": {
             "hostname": hostname,
@@ -688,7 +699,7 @@ DEFAULT_TTL = {"min": 0, "default": 7200, "max": 31536000}
 def make_default_behavior(domain_config, origin_content):
     """Create the default cache behavior."""
     hostname = domain_config["hostname"]
-    sanitized = sanitize_hostname(hostname)
+    sanitized = domain_config.get("sanitized_name") or sanitize_hostname(hostname)
     return {
         "path_pattern": "*",
         "precedence": 0,
@@ -754,6 +765,22 @@ def find_or_create_behavior(ir, path_pattern, domain_config, origin_content):
 
 
 # ── main processing ──────────────────────────────────────────────────────────
+
+def _never_caches(rule):
+    return rule.get("action_parameters", {}).get("cache") is False
+
+
+def _tag_non_convertible(ir, rule_type, source_id, uncached=False):
+    """Mark the non-convertible entries of the rule that was just placed, for the report: its type,
+    and whether the rule keeps responses out of the cache."""
+    ir.setdefault("_rule_types", {})[source_id] = rule_type
+    for beh in ir["cache_behaviors"]:
+        for nc in beh["non_convertible"]:
+            if "rule_type" not in nc:
+                nc["rule_type"] = rule_type
+                if uncached:
+                    nc["uncached"] = True
+
 
 def process_domain(hostname, domain_config, all_rules, ip_lists,
                    bulk_redirects, managed_transforms):
@@ -824,6 +851,7 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
             if left_out and len(left_out) == len(results):
                 claim_non_convertible(ir, "rule", unit_id, reason=reason, description=rule.get("description", ""),
                                       legacy_cf_source_rule=rule.get("id", ""))
+                _tag_non_convertible(ir, rule_type, unit_id, _never_caches(rule))
                 continue
             for part in [] if left_out else dropped:
                 default_beh["non_convertible"].append({
@@ -836,6 +864,9 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
                     _mark_result_non_convertible(ir, r, reason, expr, "rule", unit_id)
                 else:
                     _place_result(ir, r, domain_config, origin_content, cond, expr, source_id=unit_id)
+            _tag_non_convertible(ir, rule_type, unit_id, _never_caches(rule) and not any(
+                op["type"] == "cache_bypass" and op["seq"] == ir["_seq"]
+                for b in ir["cache_behaviors"] for op in b["viewer_request_ops"]))
 
     # Process Cloud Connector rules
     for cc_index, rule in enumerate(all_rules.get("cloud_connector", [])):
@@ -862,17 +893,17 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
         _strip_host_in_result(result, hostname, own_records)
         _place_result(ir, result, domain_config, origin_content, cond, expr,
                       source_kind="cloud_connector", source_id=unit_id)
+        _tag_non_convertible(ir, "cloud_connector", unit_id)
 
     # Process bulk redirects
     _process_bulk_redirects(ir, hostname, apex, bulk_redirects, domain_config, origin_content)
+    _tag_non_convertible(ir, "bulk_redirect", "bulk_redirects")
 
     # Process managed transforms
     _process_managed_transforms(ir, managed_transforms, default_beh)
+    _tag_non_convertible(ir, "managed_transform", "managed_transforms")
 
-    # Before replay: if a header name is handled by BOTH the RHP and the CFF, move
-    # its RHP effects into the CFF so AWS's fixed RHP-then-CFF order can't reverse
-    # the source (Cloudflare) order for that header.
-    _reconcile_mixed_op_headers(ir, domain_config, origin_content)
+    _move_headers_to_function(ir, domain_config, origin_content)
 
     # Replay recorded NATIVE effects onto every behavior in source-rule order (F2).
     # MUST run after ALL effects are recorded (rules + cloud connector + managed
@@ -936,6 +967,10 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
     # the per-op / per-KVS provenance the coordinator reads).
     _coordinate_artifacts_and_claims(ir)
 
+    for beh in ir["cache_behaviors"]:
+        for nc in beh["non_convertible"]:      # the ones that no single rule loop above wrote
+            nc.setdefault("rule_type", ir["_rule_types"].get(nc.get("cf_source_rule"), ""))
+
     # Drop build-time-only bookkeeping from the emitted IR (see _strip_build_internals).
     # (`seq` stays ON each op — the JS generator sorts by it; harmless persisted
     # metadata.) `_inventory` + `_claims` are DELIBERATELY KEPT: the finalize ledger gate
@@ -946,7 +981,7 @@ def process_domain(hostname, domain_config, all_rules, ip_lists,
 
 # Build-time-only IR keys that must NOT reach the written IR. NB: `_inventory` and `_claims`
 # are DELIBERATELY kept for the finalize ledger gate and are NOT in this set.
-_BUILD_INTERNAL_KEYS = ("_native_effects", "_entered_rule_ids", "_accounted_rule_ids",
+_BUILD_INTERNAL_KEYS = ("_native_effects", "_rule_types", "_entered_rule_ids", "_accounted_rule_ids",
                         "_seq", "_unit_ids", "_kvs_index",
                         "_native_applied", "_native_overlap_nc")
 
@@ -1013,7 +1048,7 @@ def _warn_rewrites_into_behaviors(ir):
     Rules use the path from after it."""
     for beh in ir["cache_behaviors"]:
         for op in beh["viewer_request_ops"]:
-            target = _rewrite_target_pattern(op["params"].get("path_lowered")) \
+            target = rewrite_target_pattern(op["params"].get("path_lowered")) \
                 if op["type"] == "rewrite" else None
             if not target:
                 continue
@@ -1029,21 +1064,13 @@ def _warn_rewrites_into_behaviors(ir):
                     "for the original path if they should.")
 
 
-def _rewrite_target_pattern(lowered):
-    """A pattern for the paths a rewrite can produce, or None when its start isn't fixed."""
-    if not lowered:
-        return None
-    if lowered["kind"] == "literal":
-        return lowered["value"]
-    node = lowered["ast"]
-    args = node.get("args") or [{}]
-    if node.get("func") == "concat":
-        text = args[0].get("value") if args[0].get("type") == "literal" else ""
-    elif node.get("func") in ("regex_replace", "wildcard_replace"):
-        text = args[2].get("value", "").split("$")[0]
-    else:
-        return None
-    return text + "*" if str(text).startswith("/") else None
+def _rewrite_crosses(scope, rewrites):
+    """True if a rewrite can move a request into `scope` or out of it. CloudFront chooses the cache
+    behavior by the original path, Cloudflare's later rules see the new one."""
+    return scope != "*" and any(
+        (patterns_overlap(source, scope) or not target or patterns_overlap(target, scope))
+        and not (pattern_contains(scope, source) and target and pattern_contains(scope, target))
+        for source, target in rewrites)
 
 
 def _strip_build_internals(ir):
@@ -1331,8 +1358,8 @@ def _coordinate_artifacts_and_claims(ir):
                 _claimed_nc_leaves.add(nc_leaf)
                 claim_non_convertible(
                     ir, e["_source_kind"], e["_source_id"],
-                    reason=(f"native {e['kind']} cross-overlaps every behavior it could apply "
-                            f"to and survives on none — no CloudFront equivalent"),
+                    reason=(f"{NATIVE_NAMES[e['kind']]} is not set anywhere. Every cache behavior that the "
+                            "rule touches also serves requests that the rule doesn't match."),
                     description=e.get("description", ""), owned_pointers=owned_pointers)
         else:
             # PURE overwrite loser → EXACT exact_noop (sentinel None artifact_id).
@@ -1347,8 +1374,8 @@ def _coordinate_artifacts_and_claims(ir):
     for slot in _winner_by_key.values():
         e = slot["e"]
         status = OUTCOME_LOSSY if slot["overlapped"] else OUTCOME_EXACT
-        reason = (f"native {e['kind']} converts where it contains a behavior but cross-overlaps "
-                  f"another (partial coverage)") if slot["overlapped"] else None
+        reason = (f"{NATIVE_NAMES[e['kind']]} is set on some of the cache behaviors that the rule touches. "
+                  "On the others it is not, because they also serve requests that the rule doesn't match.") if slot["overlapped"] else None
         ref = {"source_kind": e["_source_kind"], "source_id": e["_source_id"],
                "owned_key_segments": e["_owned_key_segments"],
                "outcome_status": status, "outcome_reason": reason}
@@ -1532,21 +1559,16 @@ def _warn_case_insensitive_native(ir, condition, pattern, source):
     De-duplicated per (rule, pattern)."""
     if not isinstance(condition, dict) or "logic" in condition:
         return
+    name = source.get("description") or source.get("cf_source_rule") or "(cache)"
     if pattern != "*" and _query_can_match(condition, pattern):
-        name = source.get("description") or source.get("cf_source_rule") or "(cache)"
         msg = (f"Rule \"{name}\" compares the path together with the query string. The cache behavior "
                f"'{pattern}' looks at the path only, so it also matches requests with another query string.")
         if msg not in ir["metadata"].setdefault("conversion_warnings", []):
             ir["metadata"]["conversion_warnings"].append(msg)
     if not _pattern_case_insensitive_letters(condition, pattern):
         return
-    rid = source.get("cf_source_rule", "")
-    msg = (f"Rule {rid or '(cache)'}: path pattern '{pattern}' comes from a "
-           f"case-INSENSITIVE Cloudflare `wildcard`, but the CloudFront cache "
-           f"behavior is CASE-SENSITIVE — requests with different capitalization "
-           f"(e.g. '{pattern.upper()}') that Cloudflare matched will NOT match this "
-           f"behavior. If your paths can vary in case, switch the source rule to "
-           f"`strict wildcard` or normalize case at the origin.")
+    msg = (f"Rule \"{name}\" ignores upper and lower case. The cache behavior `{pattern}` doesn't, so it "
+           f"misses requests like `{pattern.upper()}`.")
     warns = ir["metadata"].setdefault("conversion_warnings", [])
     if msg not in warns:
         warns.append(msg)
@@ -1843,6 +1865,14 @@ def _record_native_effect(ir, scope_pattern, kind, params, source,
 # `X-Frame-Options` generator desync). An unsupported header never reaches the RHP branch.
 
 
+# What the report calls a native effect.
+NATIVE_NAMES = {
+    "ttl_override": "The edge TTL", "ttl_respect_origin": "The edge TTL", "cache_key": "The cache key",
+    "compression": "Compression", "origin": "The origin", "rhp_security": "The response header",
+    "rhp_custom": "The response header", "rhp_remove": "The removal of the response header",
+    "rhp_cors": "The CORS header"}
+
+
 def _apply_native_effect(beh, kind, params, seq=0):
     """Apply one native effect onto one behavior and RETURN THE SET OF LAST-WINS SLOTS it
     actually WROTE. Pure w.r.t. the behavior dict — the replay pass decides WHICH behaviors
@@ -1882,32 +1912,32 @@ def _apply_native_effect(beh, kind, params, seq=0):
         cp["enable_gzip"] = params.get("enable_gzip", True)
         cp["enable_brotli"] = params.get("enable_brotli", True)
         return {"compression"}
-    elif kind == "rhp_security":
-        sh = beh["response_headers_policy"]["security_headers"]
-        # CANONICAL name for BOTH the dict key and the slot — must match what the HCL
-        # generator reads, so the ledger winner and the emitted header can't disagree.
+    elif kind in ("rhp_security", "rhp_custom", "rhp_remove"):
+        rhp = beh["response_headers_policy"]
+        # CANONICAL name for the dict key: it must match what the HCL generator reads.
         cname = _canonical_rhp_header(params["name"])
-        # Store the NORMALIZED value the processor's capability.parse() accepted — the
-        # generator renders THIS via the same capability's render() (no independent
-        # re-parse). Raw value kept for reference/report only. The managed-transform
-        # producer doesn't pre-parse, so derive it here from the SAME registry (its two
-        # hardcoded values, nosniff / SAMEORIGIN, always parse) — never leave it None on
-        # a security header or the generator would emit nothing.
-        normalized = params.get("normalized")
-        if normalized is None:
-            cap = security_capability(params["name"])
-            normalized = cap["parse"](params["value"]) if cap else None
-        entry = {"value": params["value"], "operation": params.get("operation", "set"),
-                 "normalized": normalized}
-        if params.get("_managed"):
-            # managed default: only WRITES if the header isn't already set (explicit rule
-            # wins). If it didn't write, it owns nothing → return NO slot.
-            if cname in sh:
-                return set()
-            sh[cname] = entry
+        slot = {("rhp", cname.lower())}
+        if params.get("_managed") and (cname in rhp["security_headers"] or cname.lower() in rhp["remove_headers"]):
+            return set()     # a rule of the user wins over the managed transform
+        # The last rule for a header wins.
+        rhp["security_headers"].pop(cname, None)
+        rhp["custom_headers"] = [h for h in rhp["custom_headers"] if h["name"].lower() != cname.lower()]
+        rhp["remove_headers"] = [h for h in rhp["remove_headers"] if h != cname.lower()]
+        if kind == "rhp_remove":
+            rhp["remove_headers"] = sorted(rhp["remove_headers"] + [cname.lower()])
+        elif kind == "rhp_custom":
+            rhp["custom_headers"].append({"name": params["name"], "value": params["value_lowered"]["value"],
+                                          "operation": "set"})
         else:
-            sh[cname] = entry
-        return {("rhp", cname.lower())}
+            # The NORMALIZED value the processor's capability.parse() accepted: the generator renders
+            # it with the same capability. The managed transform doesn't parse, so do it here.
+            normalized = params.get("normalized")
+            if normalized is None:
+                cap = security_capability(params["name"])
+                normalized = cap["parse"](params["value"]) if cap else None
+            rhp["security_headers"][cname] = {"value": params["value"], "normalized": normalized,
+                                              "operation": params.get("operation", "set")}
+        return slot
     elif kind == "rhp_cors":
         # DORMANT (round-13 finding 3). No producer emits rhp_cors today — a static CORS
         # header routes to a viewer-response CFF (LOSSY), never here. The native cors_config
@@ -1923,12 +1953,6 @@ def _apply_native_effect(beh, kind, params, seq=0):
             "(LOSSY). Re-enabling native CORS requires a group-level semantic check + explicit "
             "outcome assignment (see cdn_rhp_capabilities.native_cors_config_supports) — do "
             "NOT reuse the old per-header EXACT path.")
-    elif kind == "rhp_custom":
-        beh["response_headers_policy"]["custom_headers"].append({
-            "name": params["name"], "value": params["value"],
-            "operation": params.get("operation", "set"),
-        })
-        return {("rhp_custom", seq)}   # APPEND semantics → unique slot, never overwritten
     elif kind == "origin":
         beh["origin"]["domain"] = params.get("origin_host", beh["origin"]["domain"])
         beh["origin"]["s3_origin"] = _is_s3_host(beh["origin"]["domain"])
@@ -1972,10 +1996,15 @@ def _replay_native_effects(ir, domain_config, origin_content):
     #     so they must NOT become a native artifact — reviewer semantic #4).
     applied = ir.setdefault("_native_applied", [])
     overlap_nc = ir.setdefault("_native_overlap_nc", [])
+    order = {id(e): i for i, e in enumerate(effects)}
 
     for beh in ir["cache_behaviors"]:
         bp = beh["path_pattern"]
         winner_by_slot = {}   # slot -> index into `applied` of the current winner for THIS beh
+        partly = []           # (effect, slots) of the rules that match only some requests of THIS beh
+
+        def written_after(e):
+            return {slot for slot, i in winner_by_slot.items() if order[id(applied[i]["effect"])] > order[id(e)]}
         for e in effects:
             scope = e["scope"]
             if pattern_contains(scope, bp):
@@ -2001,119 +2030,75 @@ def _replay_native_effects(ir, domain_config, origin_content):
             elif pattern_contains(bp, scope):
                 continue                     # S is a narrower sibling behavior's job
             elif patterns_overlap(scope, bp):
+                partly.append((e, _apply_native_effect(copy.deepcopy(beh), e["kind"], e["params"], e["seq"])))
+        for e, slots in partly:
+            scope = e["scope"]
+            if slots <= written_after(e):
+                # Later rules set the same for every request of the behavior, so on Cloudflare this
+                # rule has no effect here either.
+                applied.append({"behavior": bp, "slot": None, "effect": e, "is_winner": False, "no_write": True})
+            else:
                 overlap_nc.append({"effect": e, "behavior": bp})
                 beh["non_convertible"].append({
                     "cf_source_rule": e["cf_source_rule"],
                     "description": e["description"],
-                    "reason": (f"native {e['kind']} scoped to '{scope}' cross-overlaps "
-                               f"behavior '{bp}' (neither contains the other) — "
-                               "CloudFront can't apply a native setting to only part "
-                               "of a behavior's traffic; scope them so one path "
-                               "contains the other, or apply it at the origin"),
+                    "reason": (f"{NATIVE_NAMES[e['kind']]} for `{scope}` is not set on the cache behavior "
+                               f"`{bp}`. The two paths overlap only in part, and CloudFront can't apply a "
+                               "setting to part of a cache behavior."),
+                    "rule_type": ir.get("_rule_types", {}).get(e["_source_id"], ""),
                     # The varying parts on their own, so the report can group rows.
                     "setting": e["kind"], "scope": scope, "behavior": bp,
+                    # Without this cache key, visitors can share what the origin made for one of them.
+                    **({"varies": "user" if e["params"].get("cookies") or "authorization" in [
+                        h.lower() for h in e["params"].get("headers", [])] else "variant"}
+                       if e["params"].get("headers") or e["params"].get("cookies") else {}),
                 })
 
 
-def _reconcile_mixed_op_headers(ir, domain_config, origin_content):
-    """ONE AWS WRITER PER RESPONSE HEADER. A header is served by the RHP (native,
-    which AWS runs BEFORE the viewer-response function) OR the CFF, never both — the
-    fixed RHP-then-CFF order can't reproduce arbitrary Cloudflare source order
-    (remove(1)+set(2) → RHP-set + CFF-remove → wrongly removed). When a header is
-    touched by both, move all its RHP effects into the CFF, PRESERVING each effect's
-    screened condition/raw/seq. Runs before replay so moved effects never reach RHP.
+def _move_headers_to_function(ir, domain_config, origin_content):
+    """Use the function instead of the response headers policy for the header changes the policy
+    can't do:
 
-    Two move triggers:
-    - PER NAME: the header already has a CFF response-header op (remove / dynamic /
-      conditional), so unify it in the CFF.
-    - WHOLE CORS GROUP: CloudFront's `origin_override` is ONE boolean for the ENTIRE
-      CorsConfig, not per header. So if ANY mix of add/set exists ACROSS ALL the
-      behavior's CORS headers (e.g. add Allow-Origin + set Allow-Methods — different
-      names), the single flag can't encode it → move the ENTIRE CORS group to the
-      CFF. (A pure-all-add or pure-all-set CORS group stays native.)
-    """
-    effects = ir.get("_native_effects", [])
-    rhp_names = set()         # lowercased names with a (non-managed) RHP effect
-    cors_ops = set()          # operations seen across ALL CORS RHP effects
-    has_cors = False
-    for e in effects:
-        if e["kind"] in ("rhp_security", "rhp_cors") and not e["params"].get("_managed"):
-            rhp_names.add(e["params"]["name"].lower())
-            if e["kind"] == "rhp_cors":
-                has_cors = True
-                cors_ops.add(e["params"].get("operation", "set"))
-    cff_names = set()         # names with an existing CFF response-header op
-    for beh in ir["cache_behaviors"]:
-        for op in beh.get("viewer_response_ops", []):
-            if op.get("type", "").endswith("_response_header"):
-                nm = op.get("params", {}).get("name")
-                if nm:
-                    cff_names.add(nm.lower())
-
-    # CORS is one shared-flag group: mixed add/set anywhere in it → move it all.
-    cors_mixed = has_cors and ("add" in cors_ops and any(o != "add" for o in cors_ops))
-
-    def _must_move(e):
-        nm = e["params"]["name"].lower()
-        if nm in cff_names:
-            return True
-        if e["kind"] == "rhp_cors" and cors_mixed:
-            return True
-        return False
-
-    if not any(e["kind"] in ("rhp_security", "rhp_cors")
-               and not e["params"].get("_managed") and _must_move(e) for e in effects):
-        return
-    kept = []
-    for e in effects:
-        _is_hdr = e["kind"] in ("rhp_security", "rhp_cors") and not e["params"].get("_managed")
-        if _is_hdr and _must_move(e):
-            # A rehomed native RHP effect is always a `set` — response `add` is NC'd at the
-            # processor before it can become a native effect (round-19 finding 2), so it never
-            # reaches here. Guard rather than construct an `add_response_header` the hard gate
-            # would reject anyway.
-            if e["params"].get("operation") == "add":
-                raise LedgerError(
-                    "rehome: a native RHP effect with operation=add reached the CFF rehome — "
-                    "response header `add` must be non-convertible at the processor, never a "
-                    "native effect")
-            op_type = "set_response_header"
-            beh = find_or_create_behavior(ir, e["scope"], domain_config, origin_content)
-            # CARRY the internal provenance across the rehome — this viewer op is the same
-            # source unit's output as the native effect it replaces; the (id-less) unit id
-            # must survive so the viewer-op artifact channel can resolve it. Rebuilding
-            # from cf_source_rule (empty for id-less) would lose it.
-            _append_viewer_op(
-                beh, "response",
-                type=op_type,
-                cf_source_rule=e.get("cf_source_rule", ""),
-                description=e.get("description", ""),
-                # PRESERVE the effect's authoritative screened condition — a native RHP
-                # effect scoped to a path was recorded with that condition, and dropping
-                # it to `always` would fire the header on every path.
-                condition=e.get("condition") if e.get("condition") is not None else {"always": True},
-                raw_expression=e.get("raw_expression"),
-                # LOWER the static header value ONCE (round-27) — a rehomed RHP effect's value is
-                # always a literal string; the generator renders the stored LiteralValue AST.
-                params={"name": e["params"]["name"],
-                        "value_lowered": lower_literal_value(e["params"]["value"], "response_header")},
-                # CFF-attach scope from the SAME single authority (case-insensitive
-                # wildcard → all behaviors), not the native path scope e["scope"].
-                scope_pattern=_compute_scope_pattern(e.get("condition")),
-                seq=e.get("seq", 0),
-                source_kind=e.get("_source_kind", "rule"),
-                source_id=e.get("_source_id", e.get("cf_source_rule", "")),
-                owned_key_segments=e.get("_owned_key_segments"),
-                # A rehomed static security/CORS header now runs in the SAME viewer-response CFF as
-                # a dynamic set of that header — so it shares the error-response gap and is
-                # LOSSY_WITH_WARNING, NOT EXACT (round-27 review 2 finding 1). Uses the shared
-                # VIEWER_RESPONSE_GAP_REASON so it can't drift from the processor's response tail.
-                outcome_status=OUTCOME_LOSSY,
-                outcome_reason=(f"response header '{e['params']['name']}' "
-                                f"{VIEWER_RESPONSE_GAP_REASON}"))
-        else:
-            kept.append(e)
-    ir["_native_effects"] = kept
+    - A path of the rule crosses the pattern of another behavior. A static security header doesn't
+      go to the function then, the replay reports it.
+    - The rule has a path, and a rewrite can move requests into it or out of it. Only the function
+      sees the new path.
+    - The function changes the same header in an EARLIER rule. CloudFront applies the policy before
+      the viewer-response function (tested), so a later change in the function is fine."""
+    kinds = ("rhp_security", "rhp_custom", "rhp_remove")
+    effects = ir["_native_effects"]
+    patterns = {b["path_pattern"] for b in ir["cache_behaviors"]} | {e["scope"] for e in effects}
+    changes = [e for e in effects if e["kind"] in kinds and not e["params"].get("_managed")]
+    key = lambda e: (e["_source_kind"], e["_source_id"], e["params"]["name"].lower())
+    rewrites = path_rewrites(ir)
+    moved = {key(e): e for e in changes if _rewrite_crosses(e["scope"], rewrites)
+             or e["kind"] != "rhp_security" and any(
+        patterns_overlap(e["scope"], p) and not pattern_contains(e["scope"], p)
+        and not pattern_contains(p, e["scope"]) for p in patterns)}
+    first = {}     # header -> the first rule that changes it in the function
+    for name, seq in ([(op["params"]["name"].lower(), op["seq"]) for b in ir["cache_behaviors"]
+                       for op in b["viewer_response_ops"] if "name" in op["params"]]
+                      + [(k[2], e["seq"]) for k, e in moved.items()]):
+        first[name] = min(seq, first.get(name, seq))
+    moved.update({key(e): e for e in changes if first.get(key(e)[2], e["seq"]) < e["seq"]})
+    ir["_native_effects"] = [e for e in effects if e["kind"] not in kinds
+                             or e["params"].get("_managed") or key(e) not in moved]
+    for e in moved.values():
+        name, remove = e["params"]["name"], e["kind"] == "rhp_remove"
+        params = {"name": name}
+        if not remove:
+            params["value_lowered"] = e["params"].get("value_lowered") or lower_literal_value(
+                e["params"]["value"], "response_header")
+        condition = e["condition"] or {"always": True}
+        _append_viewer_op(
+            find_or_create_behavior(ir, _extract_path_from_result(e, None, None), domain_config, origin_content),
+            "response", type="remove_response_header" if remove else "set_response_header",
+            cf_source_rule=e["cf_source_rule"], description=e["description"],
+            condition=condition, raw_expression=None, params=params,
+            scope_pattern=_compute_scope_pattern(condition), seq=e["seq"],
+            source_kind=e["_source_kind"], source_id=e["_source_id"],
+            owned_key_segments=e["_owned_key_segments"], outcome_status=OUTCOME_LOSSY,
+            outcome_reason=f"response header '{name}' {VIEWER_RESPONSE_GAP_REASON}")
 
 
 def _enforce_every_rule_accounted(ir):
@@ -2249,6 +2234,20 @@ def _place_result(ir, result, domain_config, origin_content, cond, expr,
         params = result["params"]
         _record_native_effect(ir, scope, "rhp_security", params, result, source_kind, source_id)
         return
+
+    # A response headers policy also works on error responses, a viewer-response function doesn't.
+    if rtype in ("set_response_header", "remove_response_header") and not result.get("raw_expression"):
+        params, kind = result["params"], "rhp_remove"
+        possible = rhp_can_change(params["name"])
+        if rtype == "set_response_header":
+            lowered, kind = params["value_lowered"], "rhp_custom"
+            possible = (lowered["kind"] == "literal" and not is_static_cors_header(params["name"])
+                        and rhp_can_change(params["name"], lowered["value"]))
+        patterns, exact = _cache_patterns(result["condition"])
+        if possible and exact:
+            for pattern in patterns:
+                _record_native_effect(ir, pattern, kind, params, result, source_kind, source_id)
+            return
 
     if rtype == "cache_setting":
         _place_cache_setting(ir, result, domain_config, origin_content, cond, expr,
@@ -2457,10 +2456,8 @@ def _compute_scope_pattern(condition):
 # The browser_ttl LOSSY reason — one constant so the op's _outcome_reason and the report
 # warning (_mark_result_lossy) can't drift.
 _BROWSER_TTL_LOSSY_REASON = (
-    "browser_ttl (Cache-Control max-age to the viewer) is applied via a viewer-response "
-    "function, which CloudFront does NOT run on origin 4xx/5xx, custom-error, or WAF-block "
-    "responses — those responses will NOT carry the forced max-age that the Cloudflare "
-    "rule would set")
+    "The browser TTL is set by a viewer-response function. CloudFront doesn't run it on error responses "
+    "(origin 4xx/5xx, custom error pages, WAF blocks), so these keep the origin's `Cache-Control`.")
 
 
 def _split_leaf(leaf):
@@ -2656,9 +2653,8 @@ def _report_unmapped_cache_leaves(ir, result):
         ir["cache_behaviors"][0]["non_convertible"].append({
             "cf_source_rule": result.get("cf_source_rule", ""),
             "description": result.get("description", ""),
-            "reason": (f"cache rule setting leaf(s) {unhandled} have no CloudFront "
-                       "mapping and were not converted (other settings on the same "
-                       "rule were)"),
+            "reason": ("CloudFront has no counterpart for these settings of the Cache Rule: "
+                       + ", ".join(f"`{u}`" for u in unhandled) + ". Its other settings were converted."),
         })
 
 
@@ -2917,19 +2913,25 @@ def _process_managed_transforms(ir, managed_transforms, default_beh):
                 "Cloudflare's managed security headers include `Expect-CT`. It was not converted, because "
                 "browsers no longer use it.")
 
+        if h.get("enabled") and h.get("id") == "remove_x-powered-by_header":
+            _record_native_effect(ir, "*", "rhp_remove", {"name": "X-Powered-By"},
+                                  {"cf_source_rule": "managed_transform_remove_x_powered_by",
+                                   "description": "Managed Transform: remove X-Powered-By"},
+                                  source_kind="managed_transform", source_id=unit_of[id(h)])
+
     # Every OTHER enabled managed transform (e.g. add_visitor_location_headers) is inventoried above
     # but has NO CloudFront-equivalent managed transform — mark it NON_CONVERTIBLE (claim + report) so
     # it cannot silently vanish (the stated intent of inventorying every MT). The two ids handled
     # above already produce their own claims (True-Client-IP = EXACT viewer op; security headers =
     # native RHP effect), so skip them here.
-    _HANDLED_MT_IDS = {"add_true_client_ip_headers", "add_security_headers"}
+    _HANDLED_MT_IDS = {"add_true_client_ip_headers", "add_security_headers", "remove_x-powered-by_header"}
     for h in req_headers + resp_headers:
         if h.get("enabled") and h.get("id") not in _HANDLED_MT_IDS:
             claim_non_convertible(
                 ir, "managed_transform", unit_of[id(h)],
-                reason=(f"Cloudflare managed transform {h.get('id')!r} has no CloudFront-equivalent "
-                        "managed transform; apply the equivalent request/response header logic "
-                        "explicitly if needed"),
+                reason=(f"CloudFront has no setting that does the same as the Cloudflare managed "
+                        f"transform `{h.get('id')}`. If the origin needs these headers, add them in "
+                        "a function or at the origin."),
                 description=f"Managed Transform: {h.get('id')}")
 
 
@@ -3099,6 +3101,39 @@ def _decide_caching_per_behavior(ir):
                 [] if "authorization" in [h.lower() for h in key["headers"]] else ["Authorization"])
         if decision:
             policy["cache_key"]["headers"] = policy["cache_key"]["headers"] + [CACHE_BYPASS_HEADER]
+    ir["metadata"]["cached_responses"] = _cached_responses(ir, ops)
+
+
+def _cached_responses(ir, ops):
+    """What makes CloudFront keep responses that can carry a cookie, for the report. It is read from the
+    final state of each behavior; the rules only say who caused it. S3 sends no cookies.
+    {"behaviors": [path pattern], "rules": [{rule, paths, fixed_ttl}]}. The rule None stands for the files
+    that Cloudflare caches by default. fixed_ttl: "yes", "no" or "some" of the paths."""
+    behaviors, rows = [], {}
+    for beh in ir["cache_behaviors"]:
+        bp, policy = beh["path_pattern"], beh["cache_policy"]
+        if policy["caching_disabled"] or (beh["origin"]["s3_origin"] and not any(
+                op["type"] == "origin_override" for op in beh["viewer_request_ops"])):
+            continue
+        behaviors.append(bp)
+        # The rules that still count here: a later rule for every request of the behavior replaces the earlier ones.
+        causes = {None: ("", [bp])}
+        for op in ops:
+            patterns = op["_cache_patterns"]
+            whole = any(pattern_contains(p, bp) for p in patterns)
+            if whole:
+                causes = {}
+            if op["type"] == "cache_eligible" and (whole or _cache_op_touches(op, bp)):
+                causes[op["_source_id"]] = (op["description"] or op["cf_source_rule"],
+                                            [bp] if whole else [p for p in patterns if patterns_overlap(p, bp)])
+        # Nothing left, but the behavior does cache: a rewrite brings in requests of another path.
+        for source_id, (rule, paths) in (causes or {None: ("", [bp])}).items():
+            row = rows.setdefault(source_id, {"rule": rule or None, "paths": [], "fixed": set()})
+            row["paths"] += [p for p in paths if p not in row["paths"]]
+            row["fixed"].add(policy["ttl"]["min"] > 0)
+    return {"behaviors": behaviors, "rules": [
+        {"rule": r["rule"], "paths": ["*"] if "*" in r["paths"] else r["paths"],
+         "fixed_ttl": "some" if len(r["fixed"]) == 2 else "yes" if True in r["fixed"] else "no"} for r in rows.values()]}
 
 
 def _cache_op_touches(op, bp):
@@ -3129,11 +3164,9 @@ def _mark_cache_non_convertible(ir, result, expr=None, source_kind="rule", sourc
     ir["cache_behaviors"][0]["non_convertible"].append({
         "cf_source_rule": result.get("cf_source_rule", ""),
         "description": result.get("description", ""),
-        "reason": ("Cache rule condition cannot be expressed as a CloudFront "
-                   "cache behavior (path-only). Scope: "
-                   f"{result.get('raw_expression') or expr or '(complex)'}. "
-                   "Apply the cache policy manually to the matching behavior, "
-                   "or handle at the origin."),
+        "reason": ("CloudFront cache settings apply to a path pattern with `*` and `?`. The condition of this Cache "
+                   f"Rule can't be written as one: `{result.get('raw_expression') or expr or '(complex)'}`. Create a "
+                   "cache behavior for these paths by hand, or send `Cache-Control` from the origin."),
     })
 
 
@@ -3156,11 +3189,8 @@ def _mark_status_code_ttl_non_convertible(ir, result, source_kind="rule", source
     ir["cache_behaviors"][0]["non_convertible"].append({
         "cf_source_rule": result.get("cf_source_rule", ""),
         "description": f"{result.get('description', '')}: status_code_ttl",
-        "reason": ("Cloudflare sets different edge cache TTLs per response status "
-                   "code. CloudFront cache-policy TTL is status-code-agnostic, and "
-                   "Custom Error Responses only cover 4xx/5xx with a minimum-TTL "
-                   "(not exact, not 2xx). Handle per-status caching at the origin "
-                   "via Cache-Control."),
+        "reason": ("The rule sets a different edge TTL per response status code. A CloudFront cache policy has one TTL "
+                   "for all status codes. Send `Cache-Control` from the origin instead."),
     })
 
 
@@ -3386,9 +3416,10 @@ def main():
 
     success = 0
     failed = []
+    names = _unique_names([d["hostname"] for d in domain_scope.get("domains", [])])
     for domain_config in domains:
         hostname = domain_config["hostname"]
-        domain_config.update(zone_ssl=zone_ssl, own_records=own_records, bulk_problems=bulk_problems)
+        domain_config.update(sanitized_name=names[hostname], zone_ssl=zone_ssl, own_records=own_records, bulk_problems=bulk_problems)
         try:
             ir = process_domain(
                 hostname, domain_config, all_rules, ip_lists,

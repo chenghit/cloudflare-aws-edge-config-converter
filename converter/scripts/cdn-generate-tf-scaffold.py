@@ -13,7 +13,7 @@ import json, sys, os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdn_expr_parser import custom_orp_hash, s3_orp_id, orp_header_union
-from cdn_common import op_runs_on_behavior, patterns_overlap, pattern_contains
+from cdn_common import op_runs_on_behavior, path_rewrites, patterns_overlap, pattern_contains
 
 
 def load_ir(final_dir, hostname):
@@ -66,10 +66,15 @@ def _behavior_needs_cff(ir, beh, ops_key):
     'default_only' scope, which attached such ops to the default behavior only and
     silently dropped them on any overlapping ordered behavior."""
     bp = beh["path_pattern"]
+    # The response function sees the path from after a rewrite. (The rewrite itself already attaches
+    # the request function.)
+    targets = [target or "*" for source, target in path_rewrites(ir) if op_runs_on_behavior(source, bp)] \
+        if ops_key == "viewer_response_ops" else []
     for b in ir["cache_behaviors"]:
         for op in b.get(ops_key, []):
+            scope = op.get("scope_pattern", "*")
             if (op["type"] not in ("cache_bypass", "cache_eligible")     # beh["cache_decision"]
-                    and op_runs_on_behavior(op.get("scope_pattern", "*"), bp)):
+                    and (op_runs_on_behavior(scope, bp) or any(patterns_overlap(scope, t) for t in targets))):
                 return True
     return False
 
@@ -863,6 +868,7 @@ def main():
               "checkout.", file=sys.stderr)
         sys.exit(1)
 
+    try:
         try:
             import boto3
             from botocore.exceptions import ClientError

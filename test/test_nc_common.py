@@ -180,7 +180,7 @@ import json as _js2
 _NODE2 = _sh2.which("node")
 
 
-_QS_HELPER = "\n".join(_gen37._qs_helper_lines())   # the REAL _qs helper the generator injects
+_QS_HELPER = "\n".join(_gen37._QS_HELPER)   # the REAL _qs helper the generator injects
 
 
 import json as _js44   # hoisted (finding 44 + op-condition round-trip)

@@ -257,7 +257,14 @@ ir = _preprocess({
 # matches both, neither contains the other) → non_convertible recorded, NOT guessed.
 _ncs = _all_nc(ir)
 check("cross-overlap (/api/* vs *.js): reported non_convertible (not silently applied)",
-      any("cross-overlap" in n.get("reason", "") for n in _ncs), f"nc={_ncs}")
+      any("overlap only in part" in n.get("reason", "") for n in _ncs), f"nc={_ncs}")
+# a later rule for all requests sets the same: on Cloudflare the earlier rule has no effect either
+ir = _preprocess({"Cache-Rules.txt": _wrap([
+    _rule("ov1" + "0" * 29, 'ends_with(http.request.uri.path, ".js")', "x", {"edge_ttl": {"mode": "override_origin", "default": 60}}, "js"),
+    _rule("ov2" + "0" * 29, 'starts_with(http.request.uri.path, "/api/")', "x", {"edge_ttl": {"mode": "override_origin", "default": 90}}, "api"),
+    _rule("ov3" + "0" * 29, "true", "x", {"edge_ttl": {"mode": "override_origin", "default": 120}}, "all")])})
+check("cross-overlap: rules that a later rule overrides everywhere aren't reported",
+      not _all_nc(ir) and {b["cache_policy"]["ttl"]["min"] for b in ir["cache_behaviors"]} == {120}, f"nc={_all_nc(ir)}")
 
 print("== ACCEPTANCE: conditional static header after OR-prune -> non_convertible ==")
 # HSTS set on (mappable header OR unmappable bot-score). _screen_unmappable prunes
@@ -343,23 +350,34 @@ ir = _preprocess({"Cache-Rules.txt": _wrap([
 check("F2: cache=false then cache=true -> caching_disabled False (reset wins)",
       _behavior(ir, "*")["cache_policy"]["caching_disabled"] is False)
 
-print("== ACCEPTANCE(r7): mixed-op header stays in CFF, seq-ordered (F1/F3) ==")
-# remove HSTS (rule1) then set HSTS (rule2). Mixed ops on one header → ALL to CFF
-# (RHP empty), and the CFF ops carry ascending seq so `set` (later) wins over
-# `remove`. Was: RHP set + CFF remove → RHP runs first, CFF removes → wrongly gone.
-ir = _preprocess({"Response-Header-Transform.txt": _wrap([
-    _rule("i1" + "0" * 30, "true", "rewrite",
-          {"headers": {"Strict-Transport-Security": {"operation": "remove"}}}, "remove hsts"),
-    _rule("i2" + "0" * 30, "true", "rewrite",
-          {"headers": {"Strict-Transport-Security": {"operation": "set", "value": "max-age=1"}}}, "set hsts")])})
-check("F3: mixed-op HSTS not in native RHP (moved to CFF)",
-      "Strict-Transport-Security" not in _behavior(ir, "*")["response_headers_policy"]["security_headers"])
-_hsts_ops = [o for o in _resp_ops(ir, "*") if o["params"].get("name") == "Strict-Transport-Security"]
-check("F3: both HSTS ops in CFF (remove + set)", len(_hsts_ops) == 2, f"ops={_hsts_ops}")
-check("F3: CFF ops seq-ascending so later `set` wins (remove.seq < set.seq)",
-      len(_hsts_ops) == 2 and _hsts_ops[0]["seq"] < _hsts_ops[1]["seq"]
-      and _hsts_ops[1]["type"] == "set_response_header",
-      f"ops={[(o['type'], o.get('seq')) for o in _hsts_ops]}")
+print("== one header changed by several response rules ==")
+
+
+def _hsts(*rules):
+    ir = _preprocess({"Response-Header-Transform.txt": _wrap([
+        _rule(f"i{n}" + "0" * 30, expr, "rewrite", {"headers": {"Strict-Transport-Security": header}}, f"hsts {n}")
+        for n, (expr, header) in enumerate(rules)])})
+    policy = _behavior(ir, "*")["response_headers_policy"]
+    return ("Strict-Transport-Security" in policy["security_headers"], policy["remove_headers"],
+            [o["type"] for o in sorted(_resp_ops(ir, "*"), key=lambda o: o["seq"])])
+
+
+_SET, _REMOVE = {"operation": "set", "value": "max-age=1"}, {"operation": "remove"}
+_COND = 'http.referer contains "x"'
+# The policy does both, the last rule wins.
+check("remove, then set -> the policy sets it", _hsts(("true", _REMOVE), ("true", _SET)) == (True, [], []))
+check("set, then remove -> the policy removes it",
+      _hsts(("true", _SET), ("true", _REMOVE)) == (False, ["strict-transport-security"], []))
+# CloudFront applies the policy before the function.
+check("remove, then set on a condition -> policy, then function",
+      _hsts(("true", _REMOVE), (_COND, {"operation": "set", "expression": "http.host"}))
+      == (False, ["strict-transport-security"], ["set_response_header"]))
+check("set in the function, then remove -> both in the function",
+      _hsts((_COND, {"operation": "set", "expression": "http.host"}), ("true", _REMOVE))
+      == (False, [], ["set_response_header", "remove_response_header"]))
+_r = _hsts(("true", _SET), (_COND, _REMOVE))
+check("set, then remove on a condition -> policy, then function",
+      _r == (True, [], ["remove_response_header"]), _r)
 
 print("== ACCEPTANCE(r7): case-insensitive wildcard converts natively + warns (F4) ==")
 # eq (case-sensitive) → native, NO warning.
@@ -367,7 +385,7 @@ ir = _preprocess({"Cache-Rules.txt": _wrap([
     _rule("j1" + "0" * 30, 'http.request.uri.path eq "/Api"', "x",
           {"edge_ttl": {"mode": "override_origin", "default": 30}}, "eq Api")])})
 check("F4: eq (case-sensitive) -> native /Api, no case warning",
-      _behavior(ir, "/Api") is not None and not any("case-INSENSITIVE" in w for w in ir["metadata"]["conversion_warnings"]))
+      _behavior(ir, "/Api") is not None and not any("ignores upper and lower case" in w for w in ir["metadata"]["conversion_warnings"]))
 # plain wildcard w/ letters → native (behavior created) BUT a case warning recorded.
 ir = _preprocess({"Cache-Rules.txt": _wrap([
     _rule("j2" + "0" * 30, 'http.request.uri.path wildcard "/Admin/*"', "x",
@@ -375,7 +393,7 @@ ir = _preprocess({"Cache-Rules.txt": _wrap([
 check("F4: case-insensitive wildcard -> native behavior created (converted)",
       _behavior(ir, "/Admin/*") is not None and len(_all_nc(ir)) == 0)
 check("F4: case-insensitive wildcard -> case-difference warning recorded",
-      any("case-INSENSITIVE" in w for w in ir["metadata"].get("conversion_warnings", [])),
+      any("ignores upper and lower case" in w for w in ir["metadata"].get("conversion_warnings", [])),
       f"warnings={ir['metadata'].get('conversion_warnings')}")
 
 print("== ACCEPTANCE(r7): full_uri https -> path behavior (F5) ==")

@@ -77,6 +77,11 @@ def note(kind, *blocks):
 LONG_TABLE = 12
 
 
+def collapsed(what, rows, built):
+    """A block of the appendix that starts closed."""
+    return details(f"Show {len(rows)} {what if len(rows) != 1 else what.rstrip('s')}", built)
+
+
 def long_table(headers, rows, what):
     """A table that starts collapsed once it has more than LONG_TABLE rows."""
     built = table(headers, rows)

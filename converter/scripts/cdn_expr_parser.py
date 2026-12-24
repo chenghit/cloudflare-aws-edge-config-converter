@@ -6,6 +6,8 @@ Complex expressions are left as raw_expression for cdn-generate-js.py
 
 Returns (condition, raw_expression) — exactly one is non-None.
 """
+import copy
+import functools
 import hashlib
 import re
 
@@ -110,19 +112,18 @@ CF_FIELD_MAP = {
     "http.response.code": "response_code",
 }
 
-# Indexed (named) Cloudflare fields: cookies / headers / query-string args, each
-# a Map keyed by name. We support the leaf forms a rule actually uses to gate a
-# cache bypass: EXISTENCE (the bare indexed field as a boolean, "this name is
-# present") and a scalar VALUE comparison (eq/ne/contains/…), both mapped to a
-# synthetic short field carrying the name. The multi-value form
-# any(field["k"][*] == "v") parses to a raw expression (the any() wrapper is
-# unsupported) → reported non-convertible, never silently converted.
+# Indexed (named) Cloudflare fields: cookies / headers / query-string args, each a map from a name to
+# a list of values. The leaf forms:
+#   field["k"]             the name is present (the boolean, or len() for the number of values)
+#   field["k"][0]          the first value ("element": "first")
+#   any(field["k"][*] …)   one of the values ("element": "any")
+# all() and an index other than 0 don't parse, and are reported as non-convertible.
 #   cookies → request.cookies (name as-is)
 #   headers → request.headers (name LOWERCASED at render — CFF header keys are
 #             ASCII-lowercase; the Cookie header is excluded, it lives in cookies)
 #   uri.args → request.querystring (name case-sensitive, as-is)
 _RE_INDEXED_FIELD = re.compile(
-    r'^http\.request\.(cookies|headers|uri\.args)\["((?:[^"\\]|\\.)*)"\]$')
+    r'^http\.request\.(cookies|headers|uri\.args)\["((?:[^"\\]|\\.)*)"\](\[(?:0|\*)\])?$')
 _INDEXED_SHORT = {"cookies": "cookie_named", "headers": "header_named",
                   "uri.args": "arg_named"}
 
@@ -146,7 +147,14 @@ def _map_field(field):
     m = _RE_INDEXED_FIELD.match(field)
     if m:
         short = _INDEXED_SHORT[m.group(1)]
-        return short, {_SYNTHETIC_NAME_KEY[short]: m.group(2)}
+        extra = {_SYNTHETIC_NAME_KEY[short]: m.group(2)}
+        name = m.group(2).lower() if short == "header_named" else ""
+        if m.group(3):
+            # One value each. A function has the cookies in request.cookies, not as a header.
+            if name in ("host", "cookie"):
+                return name, {}
+            extra["element"] = "first" if m.group(3) == "[0]" else "any"
+        return short, extra
     return CF_FIELD_MAP.get(field, field), {}
 
 # Fields that need ORP headers
@@ -244,6 +252,12 @@ def parse_expression(expression):
           - {"field": ..., "op": ..., "value": ...}
           - {"logic": "and", "parts": [...]}
     """
+    # Every rule is parsed once per domain, and callers change the tree.
+    return copy.deepcopy(_parse_expression(expression))
+
+
+@functools.lru_cache(maxsize=None)
+def _parse_expression(expression):
     expr = expression.strip()
 
     # Unconditional
@@ -608,12 +622,10 @@ _TT_EOF = 14
 
 _OPS = {"eq", "ne", "contains", "matches", "wildcard", "in", "gt", "lt", "ge", "le"}
 _OP_CLIKE = {"==": "eq", "!=": "ne", "~": "matches", ">": "gt", "<": "lt", ">=": "ge", "<=": "le"}
-_FUNC_OPS = {"starts_with", "ends_with", "lower", "upper", "len"}
+_FUNC_OPS = {"starts_with", "ends_with", "lower", "upper", "len", "any"}
 # A ["quoted key"] subscript following a field name (cookies/headers maps). The
-# tokenizer absorbs it into the field token; an optional [*] array-expansion
-# after it (any(cookies["x"][*] == ...)) is captured so the field layer can
-# reject value-comparison forms cleanly instead of the parser choking on `[`.
-_RE_FIELD_SUBSCRIPT = re.compile(r'\[\s*"(?:[^"\\]|\\.)*"\s*\](?:\[\*\])?')
+# tokenizer absorbs it into the field token, with the [0] or [*] after it.
+_RE_FIELD_SUBSCRIPT = re.compile(r'\[\s*"(?:[^"\\]|\\.)*"\s*\](?:\[(?:0|\*)\])?')
 
 
 _RE_ESCAPE = re.compile(r'\\(?:(["\\])|x([0-9A-Fa-f]{2}))')
@@ -638,7 +650,8 @@ def _tokenize_cdn(expr):
         if ch == '(':
             tokens.append(_Token(_TT_LPAREN, '(', pos)); i += 1
         elif ch == ')':
-            tokens.append(_Token(_TT_RPAREN, ')', pos)); i += 1
+            # `lower(field["x"][*])[*]` unpacks the list again. _map checks where [*] is allowed.
+            tokens.append(_Token(_TT_RPAREN, ')', pos)); i += 4 if expr[i+1:i+4] == "[*]" else 1
         elif ch == '{':
             tokens.append(_Token(_TT_LBRACE, '{', pos)); i += 1
         elif ch == '}':
@@ -725,6 +738,7 @@ class _CDNParser:
         self.tokens = tokens
         self.expr = expr
         self.pos = 0
+        self.in_any = False
 
     def peek(self):
         return self.tokens[self.pos]
@@ -795,9 +809,33 @@ class _CDNParser:
             return self._field_expr()
         raise _ParseError(f"Unexpected token: {t.value!r} at pos {t.pos}")
 
+    def _map(self, field):
+        """_map_field, with [*] allowed inside any() only."""
+        if field.endswith("[*]") != self.in_any:
+            raise _ParseError(f"`any()` and `[*]` belong together: {field}")
+        return _map_field(field)
+
+    def _cookie_header_exists(self, field):
+        """The leaf for `headers["cookie"]` without an index if that is `field`: any cookie at all."""
+        m = _RE_INDEXED_FIELD.match(field)
+        if m and not m.group(3) and m.group(1) == "headers" and m.group(2).lower() == "cookie":
+            return {"field": "cookie", "op": "ne", "value": ""}
+        return None
+
     def _func_call(self):
         func_tok = self.advance()
         name = func_tok.value
+        if name == "any":
+            if self.in_any:
+                raise _ParseError("any() inside any()")
+            self.expect(_TT_LPAREN)
+            self.in_any = True
+            leaf = self._atom()
+            self.in_any = False
+            self.expect(_TT_RPAREN)
+            if "field" not in leaf:
+                raise _ParseError("any() needs one comparison")
+            return leaf
         # All three func branches map the field through _map_field (NOT the bare
         # CF_FIELD_MAP.get), so an INDEXED cookie/header/arg — cookies["x"],
         # headers["x"], uri.args["x"] — wrapped in len()/lower()/upper()/
@@ -812,7 +850,7 @@ class _CDNParser:
             self.expect(_TT_RPAREN)
             op = self._read_op()
             value = self._read_value()
-            mapped, extra = _map_field(field)
+            mapped, extra = self._map(field)
             result = {"field": mapped, "op": op, "value": value, **extra}
             if name == "lower":
                 result["transform"] = "lowercase"
@@ -825,7 +863,7 @@ class _CDNParser:
             self.expect(_TT_COMMA)
             value = self._read_value()
             self.expect(_TT_RPAREN)
-            mapped, extra = _map_field(field)
+            mapped, extra = self._map(field)
             return {"field": mapped, "op": name, "value": value, **extra}
         if name == "len":
             self.expect(_TT_LPAREN)
@@ -833,18 +871,28 @@ class _CDNParser:
             self.expect(_TT_RPAREN)
             op = self._read_op()
             value = self._read_value()
-            mapped, extra = _map_field(field)
+            mapped, extra = self._map(field)
+            exists = self._cookie_header_exists(field)
+            if exists:
+                if (op, value) not in (("gt", 0), ("ge", 1), ("ne", 0)):
+                    raise _ParseError("CloudFront doesn't tell how many Cookie headers a request has")
+                return exists
             return {"field": mapped, "op": op, "value": value, "size_check": True, **extra}
         raise _ParseError(f"Unknown function: {name}")
 
     def _field_expr(self):
         field_tok = self.advance()
         field = field_tok.value
-        mapped, extra = _map_field(field)
+        mapped, extra = self._map(field)
 
         # Bare boolean field (no operator follows). For an indexed cookie this is
         # the existence check (http.request.cookies["x"] → "x" is present).
         if self.peek().type not in (_TT_OP,):
+            if field.endswith("]") and not field.endswith('"]'):
+                raise _ParseError(f"A value isn't a condition: {field}")
+            exists = self._cookie_header_exists(field)
+            if exists:
+                return exists
             return {"field": mapped, "op": "eq", "value": True, **extra}
 
         op_tok = self.advance()
@@ -1446,9 +1494,8 @@ _LOWERED_SLOTS = frozenset(_SLOT_CONTEXT)
 # and share the same gap → both LOSSY). AWS-confirmed: a viewer-response function does NOT run on
 # CloudFront-generated error responses (origin 4xx/5xx, custom error pages, WAF blocks).
 VIEWER_RESPONSE_GAP_REASON = (
-    "converted to a viewer-response CloudFront Function: it applies on normal responses, but a "
-    "viewer-response function does not run on CloudFront-generated error responses (origin "
-    "4xx/5xx, custom error pages, WAF blocks), so the header is absent/unmodified there.")
+    "is changed by a viewer-response function. CloudFront doesn't run it on error responses (origin 4xx/5xx, "
+    "custom error pages, WAF blocks), so the header is missing or unchanged there.")
 
 
 def lower_literal_value(value, context, empty_behavior=LOWERED_EMPTY_NONE):
@@ -1660,6 +1707,24 @@ _CFF_DISALLOWED_HEADERS = frozenset({
 _CFF_DISALLOWED_PREFIXES = ("x-amz-cf-", "x-edge-")
 _CFF_READONLY_REQUEST = frozenset({"cdn-loop", "content-length", "host", "transfer-encoding", "via"})
 _CFF_READONLY_RESPONSE = frozenset({"warning", "via"})
+# A function can change these in a response, a response headers policy can't. The policy's other
+# exceptions are all in the lists above.
+_RHP_NOT_ALLOWED = frozenset({"content-encoding", "content-length", "host", "transfer-encoding"})
+
+
+def rhp_can_change(name, value=None):
+    """True if a response headers policy can remove this response header, or set it to `value`."""
+    return name.lower() not in _RHP_NOT_ALLOWED and (
+        value is None or name.lower() != "set-cookie" and re.fullmatch(r"[ -~]{1,1783}", value) is not None)
+
+
+_SET_COOKIE_RE = re.compile(r"^\s*([!#$%&'*+.^_`|~0-9A-Za-z-]+)=([^;]*?)\s*(?:;\s*(.*?)\s*)?$")
+
+
+def parse_set_cookie(value):
+    """(name, value, attributes) of a Set-Cookie header value, or None."""
+    m = _SET_COOKIE_RE.match(value)
+    return (m[1], m[2], m[3] or "") if m else None
 
 
 def header_mutation_capability_reason(name, phase):
@@ -1941,7 +2006,7 @@ def validate_condition_tree(cond, _depth=0):
     allowed_leaf = {"field", "op", "value", "size_check", "transform"}
     name_key = _SYNTHETIC_NAME_KEY.get(field)
     if name_key:
-        allowed_leaf.add(name_key)
+        allowed_leaf |= {name_key, "element"}
     if base_op in ("in_kvs", "not_in_kvs"):
         allowed_leaf.add("kvs_ips")
     is_full_uri_wildcard = field == "full_uri" and base_op in ("wildcard", "strict_wildcard")
@@ -1960,6 +2025,8 @@ def validate_condition_tree(cond, _depth=0):
         return f"condition leaf `size_check` must be a boolean, got {cond.get('size_check')!r}"
     if "transform" in cond and not _is_nonempty_str(cond.get("transform")):
         return f"condition leaf `transform` must be a non-empty string, got {cond.get('transform')!r}"
+    if cond.get("element", "first") not in ("first", "any"):
+        return f"condition leaf `element` must be 'first' or 'any', got {cond.get('element')!r}"
     # a synthetic indexed field's name key must be a non-empty string when present.
     if name_key and name_key in cond and not _is_nonempty_str(cond.get(name_key)):
         return f"condition leaf `{name_key}` must be a non-empty string, got {cond.get(name_key)!r}"

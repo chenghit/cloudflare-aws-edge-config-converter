@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import report_cdn as rc
+import report_risks as rr
 import report_waf as rw
 from cdn_common import emit_result
 from report_blocks import (Data, Html, Mono, code, esc, heading, inline, items, long_table, note, page, para, table)
@@ -38,7 +39,7 @@ def status_waf(waf):
     return "ok", "Ready to deploy", "All active rules were converted."
 
 
-def status_cdn(cdn):
+def status_cdn(cdn, risks):
     if rc.failure(cdn):
         return "stop", "Conversion failed", "Fix the cause below and run the CDN pipeline again."
     redesign, raises = rc.blockers(cdn)
@@ -51,6 +52,8 @@ def status_cdn(cdn):
     if cdn["summary"].get("completeness") != "COMPLETE_EXACT" or rc.excluded_domains(cdn) \
             or cdn["summary"].get("ignored_features", {}).get("active_abandoned") or cdn["summary"].get("rules_without_domain"):
         return "act", "Review, then deploy", "Some settings or domains were not converted, or behave differently."
+    if any(r.severity in ("data", "down") and r.key[:4] != "waf-" for r in risks):
+        return "act", "Review, then deploy", "All settings were converted. Check your origin before visitors use CloudFront."
     return "ok", "Ready to deploy", "All settings the converter reads were converted."
 
 
@@ -61,7 +64,7 @@ def lane(name, size, status):
 
 
 def problems(waf, cdn):
-    """Everything that stops a deployment, and the domains that are left out."""
+    """Everything that stops a deployment."""
     out = []
     for name, found in (("WAF", rw.failure(waf) if waf else None), ("CDN", rc.failure(cdn) if cdn else None)):
         if found:
@@ -82,44 +85,18 @@ def problems(waf, cdn):
         if failed:
             out.append(note("stop", heading(3, "Domains that failed"),
                             long_table(["Domain", "Reason"], [[Data(h), Data(r)] for h, r in failed], "failed domains")))
-        left_out = rc.excluded_domains(cdn)
-        if left_out:
-            out.append(note("act", heading(3, "Proxied domains without a distribution"),
-                            long_table(["Domain", "DNS record", "Reason"], [[Data(h), Mono(o), r] for h, o, r in left_out], "domains"),
-                            para("A domain with an IP address as origin needs a hostname for that origin first.")))
     return out
 
 
-def before_deploy(waf, cdn):
-    todo = []
-    if waf and not rw.failure(waf):
-        kinds = {r.get("convertibility") for _, r in rw.rules(waf)}
-        if "partial" in kinds:
-            todo.append(Html('Review the <a href="#waf-partial">partly converted WAF rules</a>. They match different traffic than on Cloudflare.'))
-        if rw.match_warnings(waf):
-            todo.append(Html('Fix the <a href="#waf-no-effect">converted rules that do not work as intended</a>.'))
-        if rw.has_differences(waf):
-            todo.append(Html('Read the <a href="#waf-differences">small differences</a> of converted rules.'))
-        if rw.left_out(waf):
-            todo.append(Html('Decide what to do about the <a href="#waf-not-converted">WAF rules that were not converted</a>.'))
-        if rw.needs_bucket(waf):
-            todo.append("Prepare an S3 bucket for the CloudFormation template. It is too large for a direct upload.")
-        over = waf["meta"].get("webacls_over_free_tier", {})
-        if over:
-            todo.append("Expect extra WAF charges until January 31, 2027 for WebACLs above 1,500 WCU: "
-                        + ", ".join(f"`{n}` ({w})" for n, w in over.items()) + ".")
-    if cdn and not rc.failure(cdn):
-        s = cdn["summary"]
-        if s.get("non_convertible_items"):
-            todo.append(Html('Read the list of <a href="#cdn-not-converted">CDN settings that were not converted</a>.'))
-        if s.get("lossy_items"):
-            todo.append(Html('Accept or work around the <a href="#cdn-lossy">CDN settings that behave differently</a>.'))
-        if s.get("ignored_features", {}).get("active_abandoned"):
-            todo.append(Html('Find replacements for the <a href="#cdn-ignored">Cloudflare features outside this conversion</a>.'))
-        todo.append("Create ACM certificates in `us-east-1` for every domain. The deployment steps list the names they must contain.")
-        if s.get("s3_oac_bucket_policy_required"):
-            todo.append("Plan a bucket policy change for each S3 origin. Without it, S3 answers 403.")
-    return todo
+def verdict(risks):
+    """How much there is to do before the deployment."""
+    first = sum(r.severity != "differ" for r in risks)
+    rest = len(risks) - first
+    if not risks:
+        return []
+    text = (f"**Handle {first} risk{'s' * (first != 1)} before visitors use the new setup.** " if first else "")
+    text += f"{rest} smaller difference{'s' * (rest != 1)} may matter to you." if rest else ""
+    return [heading(3, "What to look at first"), para(text), *rr.overview(risks)]
 
 
 def deployment(out, waf, cdn):
@@ -169,6 +146,7 @@ def build(out):
     zone = source.get("zone") or "unknown zone"
     title = f"{zone}: Cloudflare to AWS migration"
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    risks = rr.find(waf, cdn)
     lanes, level = [], []
     if waf:
         st = status_waf(waf)
@@ -176,28 +154,33 @@ def build(out):
         lanes.append(lane("AWS WAF", f"{n} active Cloudflare rules" if n else "", st))
         level.append(st[0])
     if cdn:
-        st = status_cdn(cdn)
+        st = status_cdn(cdn, risks)
         n = len(cdn["domains"])
         lanes.append(lane("Amazon CloudFront", f"{n} domain{'s' * (n != 1)}" if n else "", st))
         level.append(st[0])
     body = [heading(1, Data(title)),
             Html(f'<p class="meta">Backup {esc(source.get("backup_time") or "time unknown")}. Report written {now}.</p>\n'),
-            Html(f'<div class="lanes">{"".join(lanes)}</div>\n')] + problems(waf, cdn)
+            Html(f'<div class="lanes">{"".join(lanes)}</div>\n')] + problems(waf, cdn) + verdict(risks)
 
     def section(anchor, text, blocks):
         body.extend([heading(2, text, anchor)] + blocks)
 
-    todo = before_deploy(waf, cdn)
-    if todo:
-        section("before", "Before you deploy", [items(todo)])
-    if waf and not rw.failure(waf):
-        section("waf", "WAF results", rw.results(waf, os.path.join(SCRIPTS, "waf-verify-wcu.py")))
-    if cdn and not rc.failure(cdn):
-        section("cdn", "CDN results", rc.results(cdn))
-    if (waf and not rw.failure(waf)) or (cdn and not rc.failure(cdn)):
+    waf_ok, cdn_ok = waf and not rw.failure(waf), cdn and not rc.failure(cdn)
+    if risks:
+        section("risks", "Risks to handle", rr.section(risks))
+    choices = rr.decisions(waf, cdn)
+    if choices:
+        section("decisions", "Your decisions", choices)
+    if waf_ok or cdn_ok:
         section("deploy", "Deploy", deployment(out, waf, cdn))
-    if waf and not rw.failure(waf):
+    if waf_ok:
         section("after", "After deployment", rw.after_deploy(waf))
+    if waf_ok or cdn_ok:
+        section("appendix", "Appendix", [para("The full lists behind the risks above, the quotas and the generated resources.")])
+    if waf_ok:
+        body += rw.results(waf, os.path.join(SCRIPTS, "waf-verify-wcu.py"))
+    if cdn_ok:
+        body += rc.results(cdn)
     section("files", "Files", [files(waf, cdn)])
     return page(title, "".join(body)), "stop" if "stop" in level else "act" if "act" in level else "ok"
 

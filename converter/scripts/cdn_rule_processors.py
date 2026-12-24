@@ -14,6 +14,7 @@ from cdn_expr_parser import (
     header_mutation_capability_reason, HEADER_OPS_ACCEPTED_FOR_VALIDATION_BY_PHASE,
     LOWERED_EMPTY_NONE, LOWERED_EMPTY_DELETE_HEADER, LOWERED_EMPTY_CLEAR_QUERY,
     VIEWER_RESPONSE_GAP_REASON,
+    parse_set_cookie,
     host_leaf_is_routing, fold_condition, parse_dynamic_expression, _ParseError,
 )
 from cdn_rhp_capabilities import security_capability, is_static_cors_header
@@ -569,7 +570,7 @@ def process_redirect_rule(rule, ip_lists, phase):
 
     # Check ip.src convertibility
     if phase in IP_SRC_NON_CONVERTIBLE_PHASES and _uses_ip_src(cond, raw_expr):
-        return _make_non_convertible(rule, "ip.src condition in Cache Rules cannot be converted; CFF cannot control caching decisions")
+        return _make_non_convertible(rule, "The Cache Rule depends on the client IP (`ip.src`). CloudFront cache behaviors only match the path.")
 
     if _under_https(cond) is False and _only_changes_scheme(target_url, preserve_qs):
         # The distribution does this itself, and a function would never see the http:// request.
@@ -908,8 +909,8 @@ def process_cache_rule(rule, ip_lists, phase):
     if _uses_ip_src(cond, raw_expr):
         return _make_non_convertible(
             rule,
-            "ip.src condition in Cache Rules cannot be converted; "
-            "CFF cannot control caching decisions"
+            "The Cache Rule depends on the client IP (`ip.src`). CloudFront cache behaviors only match "
+            "the path."
         )
 
     # Resolve IP lists + screen unmappable condition fields.
@@ -1256,6 +1257,12 @@ def process_request_header_transform(rule, ip_lists, phase):
                 rule, f"'{header_name}': {_bad}", owned_key_segments=owned))
             continue
 
+        if header_name.lower() == "cookie" and operation != "remove":
+            ops.append(_make_non_convertible(
+                rule, "'Cookie': Cloudflare can only remove this request header, not set it",
+                owned_key_segments=owned))
+            continue
+
         op = {
             "type": f"{operation}_request_header",
             "cf_source_rule": rule.get("id", ""),
@@ -1308,10 +1315,9 @@ def process_response_header_transform(rule, ip_lists, phase):
     _acao, _acac = _cors.get("access-control-allow-origin", {}), _cors.get("access-control-allow-credentials", {})
     if _acao.get("value") == "*" and str(_acac.get("value", "")).lower() == "true":
         return _make_non_convertible(
-            rule, "CORS Access-Control-Allow-Origin: * with Access-Control-Allow-Credentials: true is "
-            "non-convertible — the Fetch/CORS standard forbids a wildcard origin with credentials "
-            "(browsers reject the credentialed response); CloudFront does not fix it and the "
-            "TLD-wildcard workaround is not faithful. Use explicit origins.")
+            rule, "`Access-Control-Allow-Origin: *` together with "
+            "`Access-Control-Allow-Credentials: true`: browsers reject this combination for requests "
+            "with credentials. List the allowed origins instead of `*`.")
 
     cond, raw_expr = parse_expression(expr)
 
@@ -1377,11 +1383,9 @@ def process_response_header_transform(rule, ip_lists, phase):
         # a silent no-op.
         if operation == "add":
             ops.append(_make_non_convertible(
-                rule, f"response header '{header_name}': Cloudflare `add` appends a "
-                "duplicate header (keeps existing values); CloudFront has no faithful "
-                "equivalent (RHP is set-only; CFF multiValue-from-single is "
-                "undocumented). Set the value at the origin, or use `set` if replacing "
-                "is acceptable.", owned_key_segments=owned))
+                rule, f"response header '{header_name}': Cloudflare `add` keeps the values "
+                "the origin sent and adds one more. CloudFront can only replace the header. Send the "
+                "extra value from the origin, or use `set` in Cloudflare if replacing is acceptable.", owned_key_segments=owned))
             continue
 
         # A STATIC security header routes to the native RHP only when the shared capability
@@ -1403,9 +1407,8 @@ def process_response_header_transform(rule, ip_lists, phase):
             normalized = sec_cap["parse"](value)
             if normalized is None:
                 ops.append(_make_non_convertible(
-                    rule, f"response header '{header_name}': value {value!r} has no "
-                    "faithful native Response Headers Policy representation (CloudFront "
-                    "would emit a different or empty value) — set it at the origin",
+                    rule, f"response header '{header_name}': value {value!r} can't be set "
+                    "in a CloudFront response headers policy without changing it. Set it at the origin.",
                     owned_key_segments=owned))
                 continue
             # F1: carry the SCREENED cond/raw_expr (post _screen_unmappable) so placement
@@ -1427,28 +1430,17 @@ def process_response_header_transform(rule, ip_lists, phase):
             })
             continue
 
-        if lower_name == "permissions-policy" and has_value:
-            # Permissions-Policy has no native RHP field, and it is NOT a CORS header — the
-            # CORS→CFF-LOSSY path below does not cover it. Keep it NON_CONVERTIBLE (a
-            # viewer-response CFF carries the same error-response gap, but accepting that
-            # gap for Permissions-Policy is out of this change's scope).
+        # Everything else. _place_result uses the response headers policy where it can. The rest becomes
+        # a viewer-response function, which doesn't run on error responses (origin 4xx/5xx, custom
+        # error pages, WAF blocks), so it is LOSSY_WITH_WARNING.
+        # A policy can't set a CORS header as a custom header, and its cors_config isn't the same as
+        # a fixed header.
+        if lower_name == "set-cookie" and operation == "set" and not (
+                has_value and parse_set_cookie(header_config["value"])):
             ops.append(_make_non_convertible(
-                rule, f"response header '{header_name}': no native CloudFront Response "
-                "Headers Policy field — set it at the origin", owned_key_segments=owned))
+                rule, "response header 'Set-Cookie': the function writes cookies by name, so the value must "
+                "be a fixed text like `name=value; Path=/`", owned_key_segments=owned))
             continue
-
-        # Everything else → a viewer-response CloudFront Function op. This mechanism is
-        # UNIFORMLY LOSSY_WITH_WARNING (round-27 finding 5): a viewer-response function does NOT
-        # run on CloudFront-generated error responses (origin 4xx/5xx, custom error pages, WAF
-        # blocks), so the header (set/dynamic/remove alike) is absent/unmodified there, whereas
-        # Cloudflare's response transform still applies. That error-response gap is a property of
-        # the MECHANISM, not of CORS — plain custom set, a dynamic set, and remove share it, so
-        # they are LOSSY too (previously they were wrongly EXACT). EXACT is reserved for headers
-        # a NATIVE Response Headers Policy fully covers (the security-header branch above); a
-        # header that can't accept this gap is NC'd upstream (security / Permissions-Policy).
-        #   - A STATIC CORS header additionally has the native-cors_config unfaithfulness noted
-        #     in its reason; custom_headers_config also rejects CORS names. Empty CORS value is
-        #     carried verbatim (still LOSSY), never dropped.
         cors_static = is_static_cors_header(header_name) and has_value
         op = {
             "type": f"{operation}_response_header",
@@ -1532,9 +1524,8 @@ def process_custom_error_rule(rule, ip_lists, phase):
     # ignoring it (which would leave the leaf un-accounted / wrongly claimed by the whole unit).
     if "content_type" in action_params and "content" not in action_params:
         return _make_non_convertible(
-            rule, "custom error content_type is set without content — a native custom error "
-            "response has no content-type field, so it can't be honored (set content for an "
-            "inline body, or remove content_type)")
+            rule, "The custom error rule sets a content type but no content. A CloudFront custom "
+            "error response has no content type setting. Remove the content type from the rule.")
 
     # Parse expression to check for http.response.code (at any depth, incl.
     # under a NOT node).
@@ -1559,9 +1550,9 @@ def process_custom_error_rule(rule, ip_lists, phase):
     # serve_error_inline op and no inline error KVS are produced.
     if has_content:
         return _make_non_convertible(
-            rule, "custom error rule has inline content — CloudFront's native custom_error_response "
-            "has no inline body; host the error page on an origin and reference it via "
-            "response_page_path (the inline CFF+KVS path is not a faithful conversion)")
+            rule, "The rule contains the text of the error page. A CloudFront custom error response "
+            "can only point to a page on an origin. Put the page on an origin and set its path in "
+            "`response_page_path`.")
 
     # The ERROR code (which origin status CloudFront intercepts) comes from the
     # rule's CONDITION (http.response.code eq N), NOT the action's status_code
@@ -1620,8 +1611,8 @@ def process_compression_rule(rule, ip_lists, phase):
     if _uses_ip_src(cond, raw_expr):
         return _make_non_convertible(
             rule,
-            "ip.src condition in Compression Rules cannot be converted; "
-            "CFF cannot control compression"
+            "The Compression Rule depends on the client IP (`ip.src`). CloudFront sets compression per "
+            "cache behavior, and those only match the path."
         )
     # An unstructurable condition would be silently dropped downstream — report it
     # (this processor doesn't route through _screen_unmappable).

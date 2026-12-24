@@ -215,5 +215,5 @@ decision instead of guessing; grep within the file for specifics.
 | Managed rule groups + their WCU; anti-DDoS scope-down | `waf-generate-cfn.py` (`build_managed_rules`, `MANAGED_RULE_GROUP_WCU`) |
 | STATUS: BLOCKED delivery; serial DependsOn (1-TPS throttle) | `waf-generate-cfn.py` (`main`, `_add_throttle_chains`) |
 | Optional pre-deploy WCU reconcile vs CheckCapacity | `waf-verify-wcu.py` |
-| `migration-report.html` | `generate-report.py`, `report_waf.py`, `report_blocks.py` |
+| `migration-report.html` | `generate-report.py`, `report_risks.py`, `report_waf.py`, `report_blocks.py` |
 | `--force-split` per-domain WebACLs (available, not default) | `waf-split-by-host.py` (`fold_for_domain`) + `generate_split()` |

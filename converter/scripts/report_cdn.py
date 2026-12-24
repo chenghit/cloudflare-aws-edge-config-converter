@@ -6,7 +6,7 @@ import shlex
 from collections import Counter
 
 from cdn_common import QUOTA_RAISE, QUOTA_REDESIGN, derive_cert_domain
-from report_blocks import (Data, Html, Mono, code, details, heading, inline, items, long_table,
+from report_blocks import (Data, Html, Mono, code, collapsed, details, heading, inline, items, long_table,
                            names, note, para, table)
 
 CDN_DIR = "cloudflare-to-aws-cdn"
@@ -86,37 +86,38 @@ def _rule_names(ir):
         node = stack.pop()
         if isinstance(node, dict):
             if node.get("cf_source_rule") and node.get("description"):
-                found.setdefault(node["cf_source_rule"], node["description"])
+                # Entries for one setting of a rule add its name at the end, so take the shortest.
+                found[node["cf_source_rule"]] = min(found.get(node["cf_source_rule"], node["description"]), node["description"], key=len)
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
     return found
 
 
-def _domain_cell(hosts, total):
+def domain_cell(hosts, total):
     return f"All {total}" if total > 1 and len(hosts) == total else names(sorted(hosts))
 
 
 def results(cdn):
+    """The CDN part of the appendix."""
     s, irs = cdn["summary"], cdn["domains"]
     behaviors = [(ir["metadata"]["hostname"], b) for ir in irs for b in ir["cache_behaviors"]]
-    out = [heading(3, "Generated resources"),
+    out = [heading(3, "Generated CloudFront resources"),
            table(["Resource", "Count"], [
                ["CloudFront distributions", len(irs)], ["Cache behaviors", len(behaviors)],
                ["Unique cache, origin request and response headers policies", s.get("total_policies", "")],
                ["CloudFront Functions after sharing", s.get("cff_total", "")],
                ["CloudFront KeyValueStores after sharing", s.get("kvs_total", "")]])]
-    out += _default_caching(irs) + _not_converted(cdn, behaviors) + _without_domain(s) + _lossy(cdn) + _ignored(s) + _warnings(s)
-    out += _overlaps(behaviors) + _facts(cdn, behaviors) + _resources(cdn)
-    return out
+    return (out + _not_converted(cdn) + _without_domain(s) + _lossy(cdn) + _ignored(s) + _messages(s) + _overlaps(behaviors)
+            + _facts(cdn, behaviors) + _resources(cdn))
 
 
-def _default_caching(irs):
+def default_caching(irs):
     hosts = [ir["metadata"]["hostname"] for ir in irs
              if any(b.get("cache_decision") == "default_caching" for b in ir["cache_behaviors"])]
     if not hosts:
         return []
-    return [heading(3, "Check if you need Cloudflare's default caching", "cdn-default-caching"),
+    return [heading(3, "Do you need Cloudflare's default caching?", "cdn-default-caching"),
             para("Cloudflare caches files by their extension (`.js`, `.css`, `.jpg` and about 50 others), for two hours if the origin sends no "
                  "`Cache-Control`. It does not cache HTML or API responses. CloudFront has no such rule, so a CloudFront Function does this "
                  "check. It runs on each request to the cache behaviors whose caching no Cache Rule decides."),
@@ -142,38 +143,62 @@ def _without_domain(s):
             long_table(["Type", "Rule", "Expression or source URL"], rows, "rules")]
 
 
-def _not_converted(cdn, behaviors):
-    total = len(cdn["domains"])
-    ids = {}
+# What the report calls the settings that apply to a part of a rule's paths.
+SETTINGS = {"ttl_override": "edge TTL", "ttl_respect_origin": "edge TTL", "cache_key": "cache key", "origin": "origin",
+            "compression": "compression", "rhp_security": "response header", "rhp_custom": "response header",
+            "rhp_remove": "removal of a response header"}
+PARTLY = ("The path of the rule overlaps another cache behavior only in part, and CloudFront cannot apply a setting to part of a cache "
+          "behavior. Scope the rules so that one path contains the other, or set the value at the origin.")
+
+
+def nc_rows(cdn):
+    """[{rule, reason, type, uncached, varies, hosts, places}] of the settings without a conversion.
+    places: {(setting, rule path, cache behavior): hosts}"""
+    ids, rows = {}, {}
     for ir in cdn["domains"]:
         ids.update(_rule_names(ir))
-    groups = {}
-    for host, b in behaviors:
-        for nc in b.get("non_convertible", []):
-            if nc.get("type") == "shadowed_rule":
-                continue
-            rule = nc.get("description") or ids.get(nc.get("cf_source_rule")) or nc.get("cf_source_rule", "")
-            partly = "scope" in nc
-            reason = (("These settings apply to a path that only partly overlaps another cache behavior. CloudFront cannot "
-                       "apply a setting to part of a behavior. Scope the rules so that one path contains the other, or set the "
-                       "value at the origin.") if partly else nc.get("reason", ""))
-            g = groups.setdefault((rule, reason), {"hosts": set(), "places": {}})
-            g["hosts"].add(host)
-            place = (nc["setting"], nc["scope"], nc["behavior"]) if partly else ("", "", b["path_pattern"])
-            g["places"].setdefault(place, set()).add(host)
+    for ir in cdn["domains"]:
+        for b in ir["cache_behaviors"]:
+            for nc in b.get("non_convertible", []):
+                if nc.get("type") == "shadowed_rule":
+                    continue
+                rule = nc.get("description") or ids.get(nc.get("cf_source_rule")) or nc.get("cf_source_rule", "")
+                partly = "scope" in nc
+                varies = nc.get("varies", "") if not b["origin"].get("s3_origin") else ""
+                reason = PARTLY if partly else nc.get("reason", "")
+                row = rows.setdefault((rule, reason, varies), {
+                    "rule": rule, "reason": reason, "type": nc.get("rule_type", ""), "uncached": bool(nc.get("uncached")),
+                    "varies": varies, "hosts": set(), "places": {}})
+                row["hosts"].add(ir["metadata"]["hostname"])
+                place = (SETTINGS.get(nc["setting"], nc["setting"]), nc["scope"], nc["behavior"]) if partly else ("", "", b["path_pattern"])
+                row["places"].setdefault(place, set()).add(ir["metadata"]["hostname"])
+    return list(rows.values())
+
+
+def _not_converted(cdn):
+    total = len(cdn["domains"])
     out = [heading(3, "Settings that were not converted", "cdn-not-converted")]
+    groups = {}
+    for r in nc_rows(cdn):
+        rules = groups.setdefault(r["reason"], {})
+        g = rules.setdefault(r["rule"], {"hosts": set(), "places": {}})
+        g["hosts"] |= r["hosts"]
+        for place, hosts in r["places"].items():
+            g["places"].setdefault(place, set()).update(hosts)
     if not groups:
         return out + [para("None.")]
     rows = []
-    for (rule, reason), g in groups.items():
-        where = ""
-        if any(p[1] for p in g["places"]):
-            where = details("Show paths", _overlap_table(g["places"], total))
-        elif any(p[2] not in ("default", "*") for p in g["places"]):
-            where = names(sorted({p[2] for p in g["places"]}))
-        rows.append([Data(rule), reason, _domain_cell(g["hosts"], total), where])
+    for reason, rules in groups.items():
+        where = []
+        for rule, g in rules.items():
+            if any(p[1] for p in g["places"]):
+                where.append(details(Data(rule), _overlap_table(g["places"], total)))
+            elif any(p[2] not in ("default", "*") for p in g["places"]):
+                where.append(names(sorted({p[2] for p in g["places"]})))
+        rows.append([names(rules, 6), reason, domain_cell(set().union(*(g["hosts"] for g in rules.values())), total),
+                     Html("".join(where))])
     return out + [para("These settings are missing on CloudFront. Other settings of the same rule may still be converted."),
-                  table(["Cloudflare rule", "Reason", "Domains", "Where"], rows)]
+                  collapsed("reasons", rows, table(["Cloudflare rules", "Reason", "Domains", "Where"], rows))]
 
 
 def _overlap_table(places, total):
@@ -188,12 +213,12 @@ def _overlap_table(places, total):
     for (scope, kinds, hosts), behaviors in by_scope.items():
         rows.setdefault((tuple(sorted(behaviors)), kinds, hosts), []).append(scope)
     return table(["Path of the rule", "Overlaps these cache behaviors", "Settings", "Domains"],
-                 [[names(sorted(scopes)), names(behaviors), names(kinds, 9), _domain_cell(hosts, total)]
+                 [[names(sorted(scopes)), names(behaviors), names(kinds, 9), domain_cell(hosts, total)]
                   for (behaviors, kinds, hosts), scopes in rows.items()])
 
 
-def _lossy(cdn):
-    total = len(cdn["domains"])
+def lossy_groups(cdn):
+    """{difference: (rules, hosts)}"""
     ids, groups = {}, {}
     for ir in cdn["domains"]:
         ids.update(_rule_names(ir))
@@ -201,12 +226,17 @@ def _lossy(cdn):
         g = groups.setdefault(it["reason"], (set(), set()))
         g[0].update(str(ids.get(k[1], k[1])) for k in it["source_keys"])
         g[1].add(it["hostname"])
+    return groups
+
+
+def _lossy(cdn):
+    groups = lossy_groups(cdn)
     if not groups:
         return []
+    rows = [[names(sorted(rules)), reason, domain_cell(hosts, len(cdn["domains"]))] for reason, (rules, hosts) in groups.items()]
     return [heading(3, "Settings that behave differently", "cdn-lossy"),
             para("These settings are deployed, with a known difference that you accept when you deploy."),
-            table(["Cloudflare rules", "Difference", "Domains"],
-                  [[names(sorted(rules)), reason, _domain_cell(hosts, total)] for reason, (rules, hosts) in groups.items()])]
+            collapsed("differences", rows, table(["Cloudflare rules", "Difference", "Domains"], rows))]
 
 
 def _ignored(s):
@@ -223,14 +253,16 @@ def _ignored(s):
     return out
 
 
-def _warnings(s):
+def _messages(s):
     counted = Counter(s.get("warnings", []))
-    rows = [[w, n if n > 1 else ""] for w, n in counted.items() 
+    rows = [[w, n if n > 1 else ""] for w, n in counted.items()
             # shown at the top of the page, or in the list of settings that behave differently
             if not w.startswith((QUOTA_RAISE, QUOTA_REDESIGN, "LOSSY_WITH_WARNING"))]
     if not rows:
         return []
-    return [heading(3, "CDN warnings"), long_table(["Warning", "Times reported"], rows, "warnings")]
+    return [heading(3, "CDN messages", "cdn-messages"),
+            para("Everything the converter reported. What needs your attention is also in the risks and decisions above."),
+            collapsed("messages", rows, table(["Message", "Domains"], rows))]
 
 
 def _overlaps(behaviors):
@@ -238,7 +270,7 @@ def _overlaps(behaviors):
             for nc in b.get("non_convertible", []) if nc.get("type") == "shadowed_rule"]
     if not rows:
         return []
-    return [heading(3, "Cache behaviors that may never match"),
+    return [heading(3, "Cache behaviors that may never match", "cdn-shadowed"),
             para("CloudFront uses the first behavior whose path matches. A broader path earlier in the list can hide these behaviors."),
             long_table(["Domain", "Path pattern", "Reason"], rows, "behaviors")]
 
@@ -251,10 +283,6 @@ def _facts(cdn, behaviors):
         "Test rules that depend on location with real addresses.",
         "CloudFront redirects every `http://` request to `https://` before a rule runs. In CDN rules, `http.request.full_uri` therefore "
         "always starts with `https://`.",
-        "Cloudflare does not cache a file whose response has a `Set-Cookie` header. CloudFront does, and sends the same cookie to every "
-        "visitor. Do not set cookies on static files, or send `Cache-Control: no-store` with them.",
-        "CloudFront always checks the certificate of an https origin. A self-signed, expired or Cloudflare Origin CA certificate, or one for "
-        "another host name, gives visitors a 502 error. Install a certificate from a public CA before you change DNS.",
         "Cloudflare caches files with certain extensions for two hours when the origin sends no `Cache-Control`, and does not cache "
         "anything else. CloudFront has no such rule. The CloudFront Functions reproduce it, except where a Cache Rule already decides.",
         "CloudFront provides only the first-level subdivision of a country. `ip.src.subdivision_2_iso_code` is not converted."])]
@@ -397,7 +425,7 @@ def troubleshooting():
         ["`seed-kvs.py`: signing, NoCredentialProviders or SigV4a error", "Run `pip install 'boto3[crt]'`."],
         ["`seed-kvs.py`: `KVS ARN must be a valid ARN`", "`terraform apply` did not finish. Run it again, then run the script."],
         ["CloudFront answers 502 for every request to an https origin",
-         "CloudFront checks the origin's certificate. See the note about origins in the CDN section."]])]
+         "CloudFront checks the origin's certificate. See the risk about the origin certificate at the top of this page."]])]
 
 
 BUCKET_POLICY = """{

@@ -220,8 +220,8 @@ for r in _proc.process_response_header_transform(hdr_rule, {}, "response"):
 # a CFF op for the SAME header forces the rehome (one-writer-per-header)
 ir["cache_behaviors"][0]["viewer_response_ops"].append({
     "type": "remove_response_header", "cf_source_rule": "other",
-    "params": {"name": "Strict-Transport-Security"}, "condition": {"always": True}})
-_pre._reconcile_mixed_op_headers(ir, DC, "o.net")
+    "params": {"name": "Strict-Transport-Security"}, "condition": {"always": True}, "seq": -1})
+_pre._move_headers_to_function(ir, DC, "o.net")
 _moved = [op for op in ir["cache_behaviors"][0]["viewer_response_ops"]
           if op["type"] == "set_response_header"]
 check("#4 RHP->viewer rehome preserves _source_id (id-less unit survives)",
@@ -338,7 +338,7 @@ check("#8 add_visitor_location_headers -> ONE NC claim on its /$action leaf (not
       len(_vlC) == 1 and [list(k) for k in _vlC[0]["source_keys"]]
       == [["managed_transform", "add_visitor_location_headers", "/$action"]])
 check("#8 add_visitor_location_headers -> non_convertible report entry (surfaced to the user)",
-      len(_vlR) == 1 and "no CloudFront-equivalent" in (_vlR[0].get("reason") or ""))
+      len(_vlR) == 1 and "managed transform" in (_vlR[0].get("reason") or ""))
 
 print("== FINDING (spine) 9: bulk aggregation op keeps ALL owner refs (pre-strip) ==")
 # Build the bulk op directly (process_domain strips provenance at the end); assert the
@@ -741,7 +741,7 @@ check("2c dedup: the single NC claim owns exactly that source leaf",
 _ir3 = _pre.make_empty_ir(DC)
 _pre.find_or_create_behavior(_ir3, "*", DC, "o.net")
 _ir3["_inventory"] = [["rule", "rOR", "/edge_ttl/mode"]]
-_mk3 = lambda: {"kind": "ttl_edge", "_source_kind": "rule", "_source_id": "rOR",
+_mk3 = lambda: {"kind": "ttl_override", "_source_kind": "rule", "_source_id": "rOR",
                 "_owned_key_segments": [["edge_ttl", "mode"]]}
 _e3clean, _e3overlap = _mk3(), _mk3()   # two branch effect OBJECTS, one source leaf
 _ir3["_native_applied"] = [
@@ -932,7 +932,7 @@ check("#21 explicit EXACT result places and op carries EXACT (no reason)",
 _op21l = _place_generic({
     "type": "set_response_header", "cf_source_rule": "r1", "description": "d",
     "condition": {"always": True}, "raw_expression": None,
-    "params": {"name": "X-H", "value_lowered": _cep.lower_literal_value("1", "response_header")},
+    "params": {"name": "Access-Control-Max-Age", "value_lowered": _cep.lower_literal_value("1", "response_header")},
     "outcome_status": _pre.OUTCOME_LOSSY, "outcome_reason": "known gap"})
 check("#21 explicit LOSSY result keeps status and reason on the op",
       _op21l is not None and _op21l["_outcome_status"] == "LOSSY_WITH_WARNING"

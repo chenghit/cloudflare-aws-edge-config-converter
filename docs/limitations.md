@@ -31,7 +31,13 @@ Without a Cache Rule, Cloudflare caches files with certain extensions (`.js`, `.
 
 A function call costs $0.10 per million requests. You don't need the check if your origin sends the right `Cache-Control` for static files, pages and API responses. To turn it off for a domain, set the Terraform variable `cloudflare_default_caching` to `false`. Behaviors that had the function only for this check then have no function, and CloudFront follows the origin's `Cache-Control`. `migration-report.html` lists the domains where this saves a function.
 
-Cloudflare doesn't cache such a file if the response sets a cookie. CloudFront does, and sends the same cookie to every visitor. Don't set cookies on static files, or send `Cache-Control: no-store` with them.
+Cloudflare doesn't cache such a file if the response sets a cookie. CloudFront does, and sends the same cookie to every visitor. The same happens to any response that a Cache Rule with `cache: true` makes cacheable without setting an edge TTL. If the Cache Rule sets an edge TTL, Cloudflare removes the cookie before it caches the response. CloudFront keeps it.
+
+The tool doesn't remove cookies. `migration-report.html` lists the rules, paths and domains to check. Fix it at the origin before you change DNS:
+
+- Don't set cookies on these responses.
+- Or add `no-cache="Set-Cookie"` to the header, for example `Cache-Control: max-age=600, no-cache="Set-Cookie"`. CloudFront then caches the response without the cookie. This also works if the rule sets an edge TTL.
+- Or send `Cache-Control: no-store` or `private`, so the response isn't cached. This doesn't work if the rule sets an edge TTL.
 
 ### Cache key and `Authorization`
 
@@ -51,14 +57,22 @@ CloudFront always checks the certificate of an https origin. Cloudflare in Full 
 
 The tool converts the lists that an enabled bulk redirect rule uses. Items with `subpath_matching` and items for `http://` only are reported and not converted. Backups made before 2026-12-24 don't contain the rules. The tool then converts all lists and says so in the report.
 
+### Response headers
+
+Removing a response header, or setting it to a fixed value, goes into the Response Headers Policy if the rule applies to all requests or to paths. The policy also works on error responses. Other rules (a condition on a header or cookie, a dynamic value, a CORS header) go into the viewer-response function. CloudFront doesn't run this function when the origin answers with 400 or higher, so the header stays as the origin sent it. The report marks these rules. The security headers (HSTS, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Content-Security-Policy`, `X-XSS-Protection`) with a fixed value are the exception: on a condition that isn't a path, they are reported and not converted.
+
+- Removing `Server` or `Date`: CloudFront hides the origin's value and adds its own.
+- Setting `Set-Cookie`: the value must be fixed text in the form `name=value; Path=/`. It replaces all cookies of the response.
+- An account can have 20 custom response headers policies by default, and a policy can have 10 custom headers. The run warns when the output needs more.
+
 ### Conditional cache bypass
 
 CloudFront has no request-time "skip the cache" switch. The cache policy on a behavior fixes the cache decision, and CloudFront selects behaviors only by path, never by cookie, header or query. A Cloudflare Cache Rule can bypass the cache on a condition, e.g. when a `wordpress_logged_in` cookie is present, or on `?test=true`. To convert such a rule, the tool emits a viewer-request CloudFront Function. For matching requests, the function injects a header (`x-cf-cache-bypass`) whose value is unique per request, and that header is part of the cache key. Each matching request then gets a unique cache key, so it always misses and is always fetched from origin. This is a forced **miss**, not a true skip: the response is still stored, under a one-time key that's never reused. The effect for the viewer is identical.
 
-A bypass condition can use any field the converter can evaluate at the edge: the cookie string (`http.cookie`), query / user-agent / path substrings, method, referer, and the geo/device `CloudFront-Viewer-*` fields. For a named cookie, header or query arg, it can check whether it exists, e.g. `len(http.request.cookies["name"]) > 0`. The bypass condition runs through the same CFF condition renderer as every other rule type, so whatever converts elsewhere converts here too.
+A bypass condition can use any field the converter can evaluate at the edge: the cookie string (`http.cookie`), query / user-agent / path substrings, method, referer, and the geo/device `CloudFront-Viewer-*` fields. For a named cookie, header or query arg, it can check whether it exists (`len(http.request.cookies["name"]) > 0`), the first value (`http.request.cookies["name"][0] eq "v"`) or any of the values (`any(http.request.cookies["name"][*] eq "v")`). The bypass condition runs through the same CFF condition renderer as every other rule type, so whatever converts elsewhere converts here too.
 
 Caveats:
-- Comparing the value of a named cookie, header or query arg is **not** converted, neither as `http.request.cookies["x"][0] eq "v"` nor as `any(http.request.cookies["x"][*] == "v")`. The tool reports it as non-convertible and does not guess. For a cookie, `http.cookie contains "x=v"` does convert.
+- An index other than `[0]`, `all(...)`, and `any(...)` around several comparisons are **not** converted. The tool reports them as non-convertible and does not guess.
 - The bypass costs a CFF invocation on the behaviors it runs on. Because it writes into the cache key, matching requests also produce one-time cache entries. These are harmless: they're never re-served and age out.
 
 ### Origin forwarding & Host override
@@ -81,7 +95,7 @@ A **Host override** (Cloudflare Origin Rule) does **not** change this choice. Th
 | Snippets | JavaScript code running on Cloudflare's V8 runtime. While Snippets cannot use storage bindings (KV, D1, R2, DO), they can use `fetch()` (subrequests), `HTMLRewriter`, and `request.body`. None of these are available in CloudFront Functions. Snippets that only manipulate headers, URLs, and cookies are theoretically convertible, but Cloudflare's declarative rule types (Redirect Rules, Transform Rules, etc.) already cover these use cases, and this tool does convert those. Snippets that use `fetch()`, `HTMLRewriter`, or body access require Lambda@Edge. | Evaluate each Snippet individually. Simple header/URL logic → CloudFront Functions. `fetch()` or `HTMLRewriter` → Lambda@Edge. `request.cf.botManagement` → AWS WAF Bot Control. |
 | Workers | TypeScript/JavaScript with full Cloudflare platform bindings (KV, Durable Objects, R2, D1, Queues, etc.). Arbitrary business logic that requires understanding intent to rewrite. | Lambda@Edge for request/response processing. Complex Workers may need standalone Lambda behind CloudFront, or a full application rewrite. |
 | URL Normalization | CloudFront has no such setting. It normalizes the path on its own when it selects a cache behavior. | WAF rules get text transformations instead, see [URL path normalization in WAF rules](#url-path-normalization-in-waf-rules) |
-| Managed Transforms (except True-Client-IP and security headers) | Cloudflare-specific features. | CloudFront native equivalents where available |
+| Managed Transforms (except True-Client-IP, the removal of `X-Powered-By` and security headers) | Cloudflare-specific features. | CloudFront native equivalents where available |
 | Trace | Cloudflare-specific testing feature. | CloudWatch Logs, CloudFront real-time logs |
 
 ### Settings within convertible rule types that cannot be mapped
@@ -150,7 +164,7 @@ CloudFront path patterns only support the `*` and `?` wildcards, with no regex. 
 - **Cache Rules** (TTL / cache-key settings): a cache setting is applied to a specific behavior's cache policy, so its scope must be expressible as that behavior's path pattern. A scope that isn't (regex, a multi-field AND, a negated path) is recorded and reported as **non-convertible**.
 - **Other rule types** (redirect, rewrite, header transform, cache **bypass**): these run in a CloudFront Function, which evaluates the full condition per request. They land on the default `"*"` behavior, with the condition rendered into the CFF JS (`request.uri`-based matching). A regex/complex path still works, it just isn't a separate cache behavior.
 
-CloudFront chooses the cache behavior by the path from before a rewrite. Cloudflare's Cache Rules see the path from after it. The report names the rewrite rules whose new path belongs to another cache behavior.
+CloudFront chooses the cache behavior by the path from before a rewrite. Cloudflare's Cache Rules see the path from after it. The report names the rewrite rules whose new path belongs to another cache behavior. Response header rules follow the new path, as on Cloudflare: if a rewrite is involved, they run in the viewer-response function.
 
 ### What happens to non-convertible items
 
