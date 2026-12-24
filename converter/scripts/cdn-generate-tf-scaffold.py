@@ -12,8 +12,8 @@ Exit codes: 0 = OK, 1 = error.
 import json, sys, os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cdn_expr_parser import custom_orp_hash, orp_header_union
-from cdn_common import patterns_overlap, pattern_contains
+from cdn_expr_parser import custom_orp_hash, s3_orp_id, orp_header_union
+from cdn_common import op_runs_on_behavior, patterns_overlap, pattern_contains
 
 
 def load_ir(final_dir, hostname):
@@ -56,41 +56,49 @@ def has_viewer_response_ops(ir):
     return any(len(b.get("viewer_response_ops", [])) > 0 for b in ir["cache_behaviors"])
 
 
-def _op_runs_on_behavior(scope, bp):
-    """True if a viewer op scoped to pattern `scope` can execute for a request that
-    behavior `bp` actually SERVES. CloudFront routes each request to the first
-    behavior whose pattern matches, so `bp` serves the requests matching `bp` that
-    a more-specific behavior didn't already take. The op runs on `bp` iff:
-      - pattern_contains(scope, bp): every request `bp` serves matches scope (a
-        zone-wide `*` op runs on every behavior); OR
-      - genuine cross-overlap — they overlap and `bp` is NOT strictly broader than
-        scope. When `bp` is strictly broader (contains scope but scope doesn't
-        contain bp, e.g. bp=`*`, scope=`/api/*`), the scope region is served by its
-        own narrower behavior and never reaches `bp`, so the op does NOT run here.
-    Mirrors _replay_native_effects' routing model; over/under-attaching a CFF is a
-    silent drop or wasted assoc, so this must match routing exactly."""
-    if pattern_contains(scope, bp):
-        return True
-    if pattern_contains(bp, scope):
-        return False                         # scope siphoned to a narrower behavior
-    return patterns_overlap(scope, bp)       # true cross-overlap → can serve both
-
-
 def _behavior_needs_cff(ir, beh, ops_key):
     """Whether a behavior needs the shared viewer CFF for a given event
     (viewer_request_ops / viewer_response_ops). CloudFront function associations
     are strictly PER-BEHAVIOR with no inheritance (verified vs AWS docs), and the
     shared CFF body is the UNION of every behavior's ops each self-gating on its
     own condition — so a behavior attaches the CFF iff SOME op could execute for a
-    request it serves (see _op_runs_on_behavior). This replaces the old unsound
+    request it serves (see op_runs_on_behavior). This replaces the old unsound
     'default_only' scope, which attached such ops to the default behavior only and
     silently dropped them on any overlapping ordered behavior."""
     bp = beh["path_pattern"]
     for b in ir["cache_behaviors"]:
         for op in b.get(ops_key, []):
-            if _op_runs_on_behavior(op.get("scope_pattern", "*"), bp):
+            if (op["type"] not in ("cache_bypass", "cache_eligible")     # beh["cache_decision"]
+                    and op_runs_on_behavior(op.get("scope_pattern", "*"), bp)):
                 return True
     return False
+
+
+SWITCH = "cloudflare_default_caching"
+
+
+def _cache_policy_ref(beh):
+    """The cache policy (HCL) of a behavior. Behaviors that only need the function for
+    Cloudflare's default extension list follow the switch."""
+    ref = f"data.aws_cloudfront_cache_policy.{hcl_id(beh['cache_policy_id'])}.id"
+    off = beh.get("cache_policy_switched_off_id")
+    return f"var.{SWITCH} ? {ref} : data.aws_cloudfront_cache_policy.{hcl_id(off)}.id" if off else ref
+
+
+def _function_associations(ir, beh):
+    """The function_associations value (HCL) of a behavior, or None. CloudFront needs them on every
+    behavior (no inheritance), so attach the shared functions only where a rule can match."""
+    decision = beh.get("cache_decision")
+    request = decision == "always" or _behavior_needs_cff(ir, beh, "viewer_request_ops")
+    on = ['{ event_type = "viewer-request", function_arn = local.viewer_request_arn }'] \
+        if request or decision else []
+    off = on if request else []
+    resp = ['{ event_type = "viewer-response", function_arn = local.viewer_response_arn }'] \
+        if _behavior_needs_cff(ir, beh, "viewer_response_ops") else []
+    if not on + resp:
+        return None
+    value = "[" + ", ".join(on + resp) + "]"
+    return value if on == off else f"var.{SWITCH} ? {value} : [" + ", ".join(off + resp) + "]"
 
 
 # ── HCL generation helpers ───────────────────────────────────────────────────
@@ -146,7 +154,9 @@ def _orp_reference(beh, orp_headers, san):
     can't diverge.
     """
     if beh.get("origin", {}).get("s3_origin"):
-        return None  # S3+OAC: no ORP (Host/header forwarding breaks SigV4)
+        # The viewer's Host would break the OAC signature. Only the CloudFront-* headers that the
+        # function reads are forwarded.
+        return f"data.aws_cloudfront_origin_request_policy.{s3_orp_id(orp_headers)}.id" if orp_headers else None
     if orp_headers:
         # custom_orp forwards all viewer headers (incl. Host) + CloudFront-*
         # headers + all cookies/query strings. A Host override still works: the
@@ -267,6 +277,14 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
     cert_ref = f"var.cert_arn_{san}"
     w('')
 
+    if any(b.get("cache_policy_switched_off_id") for b in behaviors):
+        w(f'variable "{SWITCH}" {{')
+        w('  type        = bool')
+        w('  default     = true')
+        w('  description = "true: cache what Cloudflare caches by default (static file extensions, two hours without Cache-Control), decided by a CloudFront Function. false: no function, and CloudFront caches only what the origin allows with Cache-Control."')
+        w('}')
+        w('')
+
     # Policy data sources
     policy_ids = _collect_policy_ids(behaviors)
     for pid in sorted(policy_ids):
@@ -304,7 +322,12 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
     # source so 54 domains with the same header set share ONE ORP resource
     # instead of each creating an identical one (which blew the 20 custom-ORP
     # account quota). apply order: shared/ before domains/ (same as cache/RHP).
-    if orp_headers:
+    if orp_headers and has_s3:
+        w(f'data "aws_cloudfront_origin_request_policy" "{s3_orp_id(orp_headers)}" {{')
+        w(f'  name = "cfcdn-{s3_orp_id(orp_headers).replace("_", "-")}"')
+        w('}')
+        w('')
+    if orp_headers and not all(b["origin"].get("s3_origin") for b in behaviors):
         h = custom_orp_hash(orp_headers)
         w(f'data "aws_cloudfront_origin_request_policy" "custom_orp_{h}" {{')
         w(f'  name = "cfcdn-orp-custom-{h}"')
@@ -339,7 +362,7 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
             if o["protocol"] == "http":
                 proto = "http-only"
             w(f'      protocol_policy = "{proto}"')
-            w(f'      https_port     = {o["port"]}')
+            w(f'      {o["protocol"]}_port = {o["port"]}')
             # NOTE: the origin Host header is NOT set here. `Host` is on
             # CloudFront's custom-origin-header denylist (CreateDistribution
             # rejects it), and a Host override is applied in the viewer-request
@@ -356,7 +379,7 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
 
     cp_id = default_beh.get("cache_policy_id")
     if cp_id:
-        w(f'  default_cache_policy_id = data.aws_cloudfront_cache_policy.{hcl_id(cp_id)}.id')
+        w(f'  default_cache_policy_id = {_cache_policy_ref(default_beh)}')
 
     # ORP: custom ORP takes precedence over shared (see _orp_reference)
     default_orp = _orp_reference(default_beh, orp_headers, san)
@@ -368,20 +391,9 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
         w(f'  default_response_headers_policy_id = data.aws_cloudfront_response_headers_policy.{hcl_id(rhp_id)}.id')
     w('')
 
-    # Default function associations (use locals defined in functions.tf for dedup
-    # compatibility). Attach a viewer CFF only if the default behavior actually
-    # needs it — a domain whose only ops are path-specific (on ordered behaviors)
-    # leaves the default behavior with a no-op passthrough CFF, which we now omit.
-    func_assocs = []
-    if _behavior_needs_cff(ir, default_beh, "viewer_request_ops"):
-        func_assocs.append(f'    {{ event_type = "viewer-request", function_arn = local.viewer_request_arn }}')
-    if _behavior_needs_cff(ir, default_beh, "viewer_response_ops"):
-        func_assocs.append(f'    {{ event_type = "viewer-response", function_arn = local.viewer_response_arn }}')
-    if func_assocs:
-        w('  default_function_associations = [')
-        for fa in func_assocs:
-            w(f'{fa},')
-        w('  ]')
+    assocs = _function_associations(ir, default_beh)
+    if assocs:
+        w(f'  default_function_associations = {assocs}')
         w('')
 
     # Ordered cache behaviors
@@ -401,7 +413,7 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
             w(f'      compress               = true')
             b_cp = b.get("cache_policy_id")
             if b_cp:
-                w(f'      cache_policy_id = data.aws_cloudfront_cache_policy.{hcl_id(b_cp)}.id')
+                w(f'      cache_policy_id = {_cache_policy_ref(b)}')
             # ORP: the custom geo ORP forwards the CloudFront-Viewer-* headers
             # the shared CFF reads. Since the CFF runs on EVERY behavior (they
             # don't inherit associations), every behavior must forward those
@@ -414,22 +426,9 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
             b_rhp = b.get("response_headers_policy_id")
             if b_rhp:
                 w(f'      response_headers_policy_id = data.aws_cloudfront_response_headers_policy.{hcl_id(b_rhp)}.id')
-            # Attach the domain's shared CFF only to behaviors that need it —
-            # CloudFront requires explicit function_associations per behavior (no
-            # inheritance). This ordered behavior needs it iff it has its own ops
-            # OR the default behavior has a zone-wide (scope='all') op that must
-            # run everywhere. A behavior created only for a TTL/cache-key setting,
-            # with no ops and no zone-wide default op, gets no CFF.
-            b_func = []
-            if _behavior_needs_cff(ir, b, "viewer_request_ops"):
-                b_func.append(f'{{ event_type = "viewer-request", function_arn = local.viewer_request_arn }}')
-            if _behavior_needs_cff(ir, b, "viewer_response_ops"):
-                b_func.append(f'{{ event_type = "viewer-response", function_arn = local.viewer_response_arn }}')
+            b_func = _function_associations(ir, b)
             if b_func:
-                w('      function_associations = [')
-                for bf in b_func:
-                    w(f'        {bf},')
-                w('      ]')
+                w(f'      function_associations = {b_func}')
             w('    },')
         w('  ]')
         w('')
@@ -472,7 +471,7 @@ def generate_main_tf(ir, manifest, domain_to_origin_id, origins):
 def _collect_policy_ids(behaviors):
     ids = set()
     for b in behaviors:
-        for key in ("cache_policy_id", "origin_request_policy_id", "response_headers_policy_id"):
+        for key in ("cache_policy_id", "cache_policy_switched_off_id", "origin_request_policy_id", "response_headers_policy_id"):
             pid = b.get(key)
             if pid:
                 ids.add(pid)

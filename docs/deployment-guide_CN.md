@@ -127,7 +127,7 @@ terraform apply
 
 每个域名重复上面的步骤。部署或修改某个域名，不影响其他域名。
 
-本工具不生成任何 Lambda@Edge 函数。Cloudflare 按文件扩展名默认缓存的行为没有转换。需要的话，报告里有现成的 origin-response 函数，可以手动加上。
+有些域名挂函数，只是为了实现 Cloudflare 按扩展名默认缓存的行为，报告里有清单。如果源站发的 `Cache-Control` 是对的，可以关掉，省下函数费用：在域名目录里新建 `caching.auto.tfvars`，写上 `cloudflare_default_caching = false`，再 apply 一次。
 
 #### 第 4 步：导入 KVS 数据（如果有的话）
 

@@ -160,23 +160,24 @@ check("#26 cache_key: query rule EXACT (not exact_noop), owns a query-slot artif
       and any("cache_key.query" in a for a in _kq["artifact_ids"]))
 
 # (F3) precise cache-leaf ownership: edge_ttl override + un-converted status_code_ttl, and
-# cache_key header + un-converted cookie. The EXACT claim owns ONLY the converted leaves;
+# cache_key header + cookie + un-converted host.resolved. The EXACT claim owns ONLY the converted leaves;
 # the un-converted leaves are NOT in any EXACT claim (they stay legacy-NC).
 _ir26c = _pd26({"cache": [
     {"id": "cm", "enabled": True, "expression": "true", "action": "set_cache_settings",
      "action_parameters": {"edge_ttl": {"mode": "override_origin", "default": 100,
                                         "status_code_ttl": [{"status_code": 404, "value": 5}]},
                            "cache_key": {"custom_key": {"header": {"include": ["X-Foo"]},
-                                                        "cookie": {"include": ["sess"]}}}}}]})
+                                                        "cookie": {"include": ["sess"]},
+                                                        "host": {"resolved": True}}}}}]})
 _ex26 = sorted(k[2] for c in _ir26c["_claims"] if c["status"] == "EXACT"
                for k in c["source_keys"] if k[1] == "cm")
-check("#26 precise leaves: EXACT owns edge_ttl mode+default and cache_key header/include",
-      _ex26 == ["/cache_key/custom_key/header/include", "/edge_ttl/default", "/edge_ttl/mode"],
+check("#26 precise leaves: EXACT owns edge_ttl mode+default and cache_key header+cookie/include",
+      _ex26 == ["/cache_key/custom_key/cookie/include", "/cache_key/custom_key/header/include", "/edge_ttl/default", "/edge_ttl/mode"],
       f"got {_ex26}")
 check("#26 precise leaves: status_code_ttl NOT in any EXACT claim",
       not any("status_code_ttl" in x for x in _ex26))
-check("#26 precise leaves: cookie NOT in any EXACT claim",
-      not any("cookie" in x for x in _ex26))
+check("#26 precise leaves: host.resolved NOT in any EXACT claim",
+      not any("host" in x for x in _ex26))
 # consistency: the converted TTL value IS applied to the behavior
 check("#26 precise leaves: the edge_ttl value (100) is applied to the behavior config",
       _beh(_ir26c, "*")["cache_policy"]["ttl"]["default"] == 100)
@@ -190,15 +191,16 @@ def _pd27(r, mt=None):
     return _pre.process_domain("shop.example.com", _DC27, r, {}, {}, mt or {})
 
 
-# (F1) NO-WRITE effect: managed adds X-Frame-Options + X-Content-Type-Options, BUT explicit
-# rules override BOTH. The managed /$action wrote nothing that survived → it must NOT vanish
+# (F1) NO-WRITE effect: explicit rules override every header that the managed transform adds. The managed /$action wrote nothing that survived → it must NOT vanish
 # (inventory key with no claim): it gets an EXACT exact_noop claim. Assert inventory ⋈ claim
 # ⋈ final config all consistent.
 _ir27a = _pd27({"response_header": [
     {"id": "e1", "enabled": True, "expression": "true", "action": "rewrite",
      "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set", "value": "DENY"}}}},
     {"id": "e2", "enabled": True, "expression": "true", "action": "rewrite",
-     "action_parameters": {"headers": {"X-Content-Type-Options": {"operation": "set", "value": "nosniff"}}}}]},
+     "action_parameters": {"headers": {"X-Content-Type-Options": {"operation": "set", "value": "nosniff"},
+                                       "X-XSS-Protection": {"operation": "set", "value": "1; mode=block"},
+                                       "Referrer-Policy": {"operation": "set", "value": "origin"}}}}]},
     mt={"managed_response_headers": [{"id": "add_security_headers", "enabled": True}]})
 _mt27 = [c for c in _ir27a["_claims"] if any(k[0] == "managed_transform" for k in c["source_keys"])]
 check("#27 fully-overridden managed /$action still has a claim (does NOT vanish)",

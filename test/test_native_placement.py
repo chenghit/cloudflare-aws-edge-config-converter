@@ -178,11 +178,12 @@ check("cloud_connector gated on header -> non_convertible", len(_all_nc(ir)) == 
 # ── Configuration rule: ssl (per-behavior VPP) vs min_tls (distribution) ───────
 
 print("== config_rule ssl / min_tls placement ==")
-# ssl unconditional → viewer_protocol_policy on default distribution_settings
+# ssl → the protocol to the origin. Viewers are always redirected to https.
 ir = _preprocess({"Configuration-Rules.txt": _wrap([
     _rule("1" * 32, "true", "set_config", {"ssl": "flexible"}, "ssl flexible sitewide")])})
-check("ssl true -> viewer_protocol_policy set (allow-all), no non_convertible",
-      _behavior(ir, "*")["distribution_settings"].get("viewer_protocol_policy") == "allow-all"
+check("ssl flexible -> http to the origin, https for viewers, no non_convertible",
+      _behavior(ir, "*")["origin"]["protocol"] == "http" and _behavior(ir, "*")["origin"]["port"] == 80
+      and _behavior(ir, "*")["distribution_settings"].get("viewer_protocol_policy") == "redirect-to-https"
       and len(_all_nc(ir)) == 0, f"nc={_all_nc(ir)}, ds={_behavior(ir, '*')['distribution_settings']}")
 
 # ssl gated on a path (per-request) → non_convertible (VPP is site-wide here)
@@ -272,7 +273,10 @@ ir = _preprocess({"Response-Header-Transform.txt": _wrap([
 _d1 = [o for b in ir["cache_behaviors"] for o in b["viewer_response_ops"]
        if o["params"].get("name") == "Strict-Transport-Security"]
 check("conditional static HSTS after OR-prune -> non_convertible, no CFF op",
-      len(_all_nc(ir)) == 1 and len(_d1) == 0, f"nc={_all_nc(ir)} ops={_d1}")
+      len(_d1) == 0 and any("Strict-Transport" in n["reason"] or "header" in n["reason"].lower()
+                            for n in _all_nc(ir)), f"nc={_all_nc(ir)} ops={_d1}")
+check("the removed `or` branch is reported too",
+      any("without one part of its `or`" in n["reason"] for n in _all_nc(ir)), f"nc={_all_nc(ir)}")
 
 print("== ACCEPTANCE: full_uri scheme -- https maps to path, http rejected ==")
 # https:// full_uri cache rule → faithful path behavior (scheme redundant under
@@ -363,7 +367,7 @@ ir = _preprocess({"Cache-Rules.txt": _wrap([
     _rule("j1" + "0" * 30, 'http.request.uri.path eq "/Api"', "x",
           {"edge_ttl": {"mode": "override_origin", "default": 30}}, "eq Api")])})
 check("F4: eq (case-sensitive) -> native /Api, no case warning",
-      _behavior(ir, "/Api") is not None and not ir["metadata"].get("conversion_warnings"))
+      _behavior(ir, "/Api") is not None and not any("case-INSENSITIVE" in w for w in ir["metadata"]["conversion_warnings"]))
 # plain wildcard w/ letters → native (behavior created) BUT a case warning recorded.
 ir = _preprocess({"Cache-Rules.txt": _wrap([
     _rule("j2" + "0" * 30, 'http.request.uri.path wildcard "/Admin/*"', "x",
@@ -374,14 +378,14 @@ check("F4: case-insensitive wildcard -> case-difference warning recorded",
       any("case-INSENSITIVE" in w for w in ir["metadata"].get("conversion_warnings", [])),
       f"warnings={ir['metadata'].get('conversion_warnings')}")
 
-print("== ACCEPTANCE(r7): full_uri https faithful only under redirect-to-https (F5) ==")
+print("== ACCEPTANCE(r7): full_uri https -> path behavior (F5) ==")
 # default VPP (redirect-to-https): https full_uri -> native /files/*.
 ir = _preprocess({"Cache-Rules.txt": _wrap([
     _rule("k1" + "0" * 30, 'http.request.full_uri wildcard "https://www.example.com/files/*"',
           "x", {"edge_ttl": {"mode": "override_origin", "default": 120}}, "https files")])})
 check("F5: https full_uri under default (redirect-to-https) -> native /files/*",
       _behavior(ir, "/files/*") is not None and len(_all_nc(ir)) == 0)
-# allow-all (ssl=flexible): https full_uri would widen to http -> non_convertible.
+# ssl=flexible changes the protocol to the origin only, so http:// requests are still redirected.
 ir = _preprocess({
     "Configuration-Rules.txt": _wrap([
         _rule("k2" + "0" * 30, "true", "set_config", {"ssl": "flexible"}, "ssl flexible")]),
@@ -389,8 +393,8 @@ ir = _preprocess({
         _rule("k3" + "0" * 30, 'http.request.full_uri wildcard "https://www.example.com/files/*"',
               "x", {"edge_ttl": {"mode": "override_origin", "default": 120}}, "https files")]),
 })
-check("F5: https full_uri under allow-all (ssl=flexible) -> non_convertible (no widen)",
-      _behavior(ir, "/files/*") is None and len(_all_nc(ir)) >= 1,
+check("F5: https full_uri with ssl=flexible -> native /files/*",
+      _behavior(ir, "/files/*") is not None and len(_all_nc(ir)) == 0,
       f"paths={[b['path_pattern'] for b in ir['cache_behaviors']]} nc={_all_nc(ir)}")
 
 
@@ -613,10 +617,10 @@ print("== ACCEPTANCE(P1): recursive leaf inventory — nested unknown leaf repor
 ir = _preprocess({"Cache-Rules.txt": _wrap([
     _rule("t6" + "0" * 30, "true", "x",
           {"edge_ttl": {"mode": "override_origin", "default": 60},
-           "cache_key": {"custom_key": {"cookie": {"include": ["sess"]}}}}, "ttl+cookie-key")])})
-check("P1: nested cache_key.custom_key.cookie leaf reported (TTL still applied)",
+           "cache_key": {"custom_key": {"host": {"resolved": True}}}}, "ttl+host-key")])})
+check("P1: nested cache_key.custom_key.host leaf reported (TTL still applied)",
       _cache_ttl(ir, "*") == 60
-      and any("cookie" in n.get("reason", "") for n in _all_nc(ir)), f"nc={_all_nc(ir)}")
+      and any("host" in n.get("reason", "") for n in _all_nc(ir)), f"nc={_all_nc(ir)}")
 
 print("== ACCEPTANCE(L4): Cloudflare query_string schema shapes don't crash preprocess ==")
 # The real Cloudflare API shape is a LIST ({"include": ["*"]}); the old code assumed

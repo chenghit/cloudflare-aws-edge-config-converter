@@ -378,7 +378,7 @@ def _render_script(hostname, san, tests, skips, manual):
         '"""',
         'import subprocess, sys, json',
         '',
-        f'HOSTNAME = "{hostname}"',
+        f'HOSTNAME = "{hostname.replace("*", "wildcard-test")}"',
         '',
         '',
         'def curl(domain, path, method="GET"):',

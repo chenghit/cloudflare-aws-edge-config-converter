@@ -40,11 +40,13 @@ separate — conflating them is where conversions go wrong.
   - yes → its own **ordered cache behavior** for that path
   - no → the distribution's **default (`*`) behavior**
 
-Once a rule is routed to a host's distribution, the `http.host` test that routed
-it is **redundant** and gets stripped — *but only if it was a test the router
-actually consumed* (`host eq/in`, `ne/not_in`). A live host *predicate* like
-`len(http.host) gt 5` or `http.host contains "x"` does **not** route anything; it
-must be kept and rendered, or the predicate is silently dropped.
+Both answers come from one function, `fold_host`. It evaluates every host test
+against the DNS name of the distribution. A test that is true or false for all of its
+requests disappears from the condition. If the whole condition becomes false, the
+rule doesn't apply to that domain. A test that depends on the request stays and is
+rendered into the function: `len(http.host) gt 5`, or `http.host eq "a.ex.com"` on a
+`*.ex.com` record. `fold_condition` does the same for `http://` tests, which are
+always false because viewers are redirected to https.
 
 ## 3. Only then, pick the mechanism
 
@@ -54,11 +56,19 @@ rule's effect to **that behavior**:
 - **Policy** (cache policy / origin-request policy / response-headers policy) —
   for anything expressible as native CloudFront config.
 - **CloudFront Function (CFF)** — viewer-request / viewer-response logic.
-- **Lambda@Edge** — never generated. The report has an origin-response function to add by hand.
+- **Lambda@Edge**: never generated.
 
 Mechanism is the *last* decision, not the first. "It's a header rule" or "it's a
 redirect" does not decide the distribution or the behavior — host-match × path
 does.
+
+Whether a request may be cached is a decision of its own. Cloudflare makes it per
+request (extension list, `Authorization`, Cache Rules, last match wins), CloudFront per
+behavior. `_decide_caching_per_behavior` works out for each behavior if all of its
+requests have the same answer. If so, the cache policy is enough. If not, the
+viewer-request function decides and forces a miss with a random header in the cache
+key. A rewrite can change the answer for a behavior, because Cache Rules see the new path
+and CloudFront picked the behavior by the old one. See "Default caching" in `docs/conversion-policy.md`.
 
 ## 4. A CFF's headers must reach the behavior it runs on (the ORP invariant)
 
@@ -80,7 +90,15 @@ are ORP-only and can't go in a cache policy.)
 
 Field → header mapping is only half the job; the header has to physically reach
 the behavior. The pipeline attaches the custom ORP to every behavior for exactly
-this reason.
+this reason. An S3 origin gets a separate ORP that forwards only those headers, because
+the viewer's Host would break the OAC signature. For the same reason, a path that an Origin
+Rule sends from an S3 site to another host needs that host as the behavior's own origin
+(`_leave_s3_for_other_origins`). `updateRequestOrigin` alone changes where the request goes,
+not what the behavior forwards.
+
+`updateRequestOrigin({domainName})` without `hostHeader` keeps the viewer's Host if the ORP
+forwards it (tested live, the AWS documentation says otherwise). Emit `hostHeader` whenever
+the rule sets one, also when it equals the origin's name.
 
 ## 5. When something can't convert, say so — never silently drop or widen
 
@@ -103,9 +121,9 @@ model decision instead of guessing; grep within the file for the specifics.
 | Model decision | File |
 |---|---|
 | CNAME → distribution; A/AAAA-IP and cloudfront.net-loop origins excluded | `cdn-parse-dns.py` |
-| Expression → condition tree; host filter (include/exclude); path-pattern extraction | `cdn_expr_parser.py` |
+| Expression → condition tree; `fold_condition` / `fold_host`; path-pattern extraction | `cdn_expr_parser.py` |
 | Per-rule conversion + non-convertible decisions | `cdn_rule_processors.py` |
-| Host routing, host-condition stripping, behavior placement, cache rules | `cdn-preprocess.py` |
+| Host routing, behavior placement, cache decision per behavior, origin protocol, bulk redirect lists | `cdn-preprocess.py` |
 | Policy dedup, final IR, warnings and counts (`ir/cdn_summary.json`) | `cdn-finalize.py` |
 | `migration-report.html` | `generate-report.py`, `report_cdn.py`, `report_blocks.py` |
 | Condition/action → CFF JS | `cdn-generate-js.py` |

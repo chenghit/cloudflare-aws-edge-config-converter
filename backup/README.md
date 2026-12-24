@@ -118,15 +118,15 @@ The script continues after a non-fatal error, but a real failure (network, auth/
 | Rules | Rate Limits, Cache, Configuration, Redirect, Origin, Compression, URL Rewrite, Request/Response Header Transform, Custom Error, Cloud Connector |
 | DNS | All records (paginated), DNSSEC |
 | Infrastructure | Load Balancers, IP Access Rules (paginated), Page Shield, Custom Pages, SaaS Fallback Origin |
-| CDN/Performance | Smart Tiered Cache, Cache Reserve, Argo Smart Routing, Tiered Caching, URL Normalization, Managed Transforms |
-| TLS/Security | TLS 1.3, Min TLS Version, Ciphers, HTTP/3, HTTP/2, IPv6, 0-RTT, WebSockets, Early Hints, Security Level, Challenge TTL, Browser Check, Opportunistic Encryption, TLS Client Auth |
+| CDN/Performance | Smart Tiered Cache, Cache Reserve, Argo Smart Routing, Tiered Caching, Cache Level, URL Normalization, Managed Transforms |
+| TLS/Security | SSL Mode, TLS 1.3, Min TLS Version, Ciphers, HTTP/3, HTTP/2, IPv6, 0-RTT, WebSockets, Early Hints, Security Level, Challenge TTL, Browser Check, Opportunistic Encryption, TLS Client Auth |
 | Other Settings | Image Resizing, WebP, Development Mode, Always Online, Hotlink Protection, Server Side Excludes |
 | Snippets | Snippet list, routing rules, and JavaScript source code |
 
 ### Account-Level Data
 
 - IP Lists + all list items
-- Bulk Redirect Rules
+- Bulk Redirect Rules (including which lists are enabled)
 - Load Balancer Pools
 - Workers KV Namespaces (all keys and values, paginated)
 

@@ -49,7 +49,7 @@ def status_cdn(cdn):
     if rc.failed_domains(cdn):
         return "stop", "Some domains failed", "Do not deploy the domains listed below. The others were converted."
     if cdn["summary"].get("completeness") != "COMPLETE_EXACT" or rc.excluded_domains(cdn) \
-            or cdn["summary"].get("ignored_features", {}).get("active_abandoned"):
+            or cdn["summary"].get("ignored_features", {}).get("active_abandoned") or cdn["summary"].get("rules_without_domain"):
         return "act", "Review, then deploy", "Some settings or domains were not converted, or behave differently."
     return "ok", "Ready to deploy", "All settings the converter reads were converted."
 

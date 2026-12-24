@@ -10,7 +10,7 @@ import json, sys, os, hashlib, copy, re, shutil
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cdn_expr_parser import orp_header_union
+from cdn_expr_parser import CACHE_BYPASS_HEADER, custom_orps, orp_header_union
 from cdn_common import (QUOTA_RAISE, QUOTA_REDESIGN,
                         emit_result, pattern_contains, _bad_source_key)
 from cdn_rhp_capabilities import CSP_DEFAULT_QUOTA, CSP_MAX_LEN, validate_csp_quota
@@ -127,6 +127,19 @@ def normalize_policy(policy):
     return _normalize(policy)
 
 
+def add_switched_off_policies(all_irs):
+    """The cache policy a behavior uses when the user sets `cloudflare_default_caching = false`:
+    no function, so no bypass header in the key, and nothing is cached unless the origin sends
+    Cache-Control."""
+    for ir in all_irs:
+        for beh in ir["cache_behaviors"]:
+            if beh.get("cache_decision") == "default_caching":
+                off = copy.deepcopy(beh["cache_policy"])
+                off["ttl"]["default"] = 0
+                off["cache_key"]["headers"].remove(CACHE_BYPASS_HEADER)
+                beh["cache_policy_switched_off"] = off
+
+
 def dedup_policies(all_irs):
     """Deduplicate policies across all domains.
 
@@ -138,6 +151,7 @@ def dedup_policies(all_irs):
 
     policy_keys = [
         ("cache_policy", "cache_policy_id"),
+        ("cache_policy_switched_off", "cache_policy_switched_off_id"),
         ("origin_request_policy", "origin_request_policy_id"),
         ("response_headers_policy", "response_headers_policy_id"),
     ]
@@ -189,7 +203,7 @@ def dedup_policies(all_irs):
                     hash_to_id[full_hash] = pid
                     manifest[pid] = {
                         "hash": full_hash,
-                        "type": orig_key,
+                        "type": "cache_policy" if orig_key.startswith("cache_policy") else orig_key,
                         "count": 1,
                         "sample_hostname": hostname,
                         "used_by": [hostname],
@@ -502,9 +516,7 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
     # by header set), not in the manifest — count distinct header sets here so the
     # quota check (and the final ---RESULT--- warning) reflects the real total.
     # Was a bug: 54 hosts each got an identical custom ORP → hit the 20 cap.
-    custom_orp_sets = {tuple(orp_header_union(ir)) for ir in all_irs}
-    custom_orp_sets.discard(())  # domains with no native-header need
-    policy_counts["origin_request_policy"] += len(custom_orp_sets)
+    policy_counts["origin_request_policy"] += len(custom_orps(all_irs))
     for ptype, label in [
         ("cache_policy", "Custom cache policies per account"),
         ("origin_request_policy", "Custom origin request policies per account (incl. shared custom ORPs)"),
@@ -693,6 +705,8 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
         # SEPARATE report axis — NOT in STATUS, NOT in completeness). active_abandoned = real gaps;
         # native/waf/unknown buckets kept for the full breakdown. See _aggregate_ignored_features.
         "ignored_features": _aggregate_ignored_features(all_irs),
+        # Enabled rules whose hosts are not among the converted domains (zone-level, same in every IR).
+        "rules_without_domain": all_irs[0]["metadata"].get("rules_without_domain", []) if all_irs else [],
         "warnings": all_warnings,               # quota + shadow + limit + lossy warnings
         "s3_oac_bucket_policy_required": has_s3,  # every S3 origin needs a manual bucket policy
         "skipped_domains": [sd.get("hostname", "?") for sd in skipped_domains],
@@ -786,6 +800,7 @@ def main():
         )
 
     # Step 4: Policy deduplication
+    add_switched_off_policies(all_irs)
     manifest, all_irs = dedup_policies(all_irs)
 
     # Step 5: Write finalized IR files

@@ -339,8 +339,8 @@ check("#37 result_type: len(...) -> number",
 _dynop = _proc.process_response_header_transform(
     _hdr_rule("X-Test", {"operation": "set", "expression": "http.host"}), {}, "response")[0]
 _dynjs = _emit37(_dynop)
-check("#37 dynamic set evaluates the expression EXACTLY once (single `var _hv =` assignment)",
-      _dynjs.count("var _hv =") == 1
+check("#37 dynamic set evaluates the expression EXACTLY once (single `let _hv =` assignment)",
+      _dynjs.count("let _hv =") == 1
       and _dynjs.count("request.headers.host.value") == 1, _dynjs)
 check("#37 dynamic set deletes on empty/undefined result",
       "=== undefined" in _dynjs and "=== ''" in _dynjs and "delete response.headers['x-test']" in _dynjs,

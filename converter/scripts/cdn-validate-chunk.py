@@ -27,11 +27,9 @@ VR_OPS_ORDER_GROUP = {
     "rewrite": 1,
     "origin_override": 2,
     "bulk_redirect": 3,
-    # cache_bypass is emitted BEFORE header transforms (it must read the original
-    # viewer request, mirroring Cloudflare's phase order), and after redirect/
-    # rewrite/bulk. Same group as headers so IR order [rewrite, cache_bypass,
-    # set_request_header] is accepted; codegen emits bypass first within the group.
-    "cache_bypass": 4,
+    # The cache decision comes after the header transforms in the function (Cloudflare's phase
+    # order). IR order within the group doesn't matter: codegen groups by type.
+    "cache_bypass": 4, "cache_eligible": 4,
     # NO add_request_header (round-19 finding 2): header `add` is non-convertible, so no add op
     # is ever emitted. An add_*_header op in an IR is a producer bug → Check3 rejects it.
     "set_request_header": 4, "remove_request_header": 4,
@@ -147,8 +145,8 @@ def validate_domain(ir, filename):
     # Check 8: KVS requirements consistency
     kvs_req = ir.get("metadata", {}).get("kvs_requirements", {})
     kvs_data = ir.get("metadata", {}).get("kvs_data", [])
-    has_any_kvs_flag = any(kvs_req.values())
-    if has_any_kvs_flag and not kvs_data:
+    # The continent and EU tables are added by the scaffold (generate_kvs_data).
+    if (kvs_req.get("needs_redirects") or kvs_req.get("needs_ip_lists")) and not kvs_data:
         errors.append("Check8: kvs_requirements has active flags but kvs_data is empty")
     if kvs_req.get("needs_redirects") and not any(e.get("key", "").startswith("redirect:") for e in kvs_data):
         errors.append("Check8: needs_redirects is true but no redirect: entries in kvs_data")

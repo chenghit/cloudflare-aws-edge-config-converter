@@ -618,7 +618,7 @@ def assert_cff_scope():
     # it MUST attach everywhere (2 assocs). The OLD 'default_only' model attached it
     # to the default only and silently dropped it on the /files/* behavior — that
     # was the Finding-3 bug this refactor fixes.
-    ir = _mk([_beh("*", [{"type": "cache_bypass", "scope_pattern": "*",
+    ir = _mk([_beh("*", [{"type": "rewrite", "scope_pattern": "*",
                           "cf_source_rule": "r", "description": "d",
                           "condition": {"field": "uri.path", "op": "matches", "value": "^/a.*$"},
                           "raw_expression": None, "params": {}}]),

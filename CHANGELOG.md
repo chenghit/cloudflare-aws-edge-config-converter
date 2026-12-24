@@ -1,5 +1,49 @@
 # Changelog
 
+## 2026-12-24
+
+### CDN converter: same behavior as Cloudflare
+
+A review compared the generated CloudFront configuration with Cloudflare request by request and found 17 differences. All are fixed. Run the new backup script before you convert again, because some fixes need settings that older backups don't contain.
+
+Caching:
+- Cloudflare's default caching by file extension is reproduced in the viewer-request function. HTML and API responses without `Cache-Control` are no longer cached. The Terraform variable `cloudflare_default_caching` turns the check off, and the report explains when that is safe.
+- The query string is part of the cache key unless a Cache Rule says otherwise. `?v=1` and `?v=2` used to share one cached file.
+- `max-age` from the origin is respected up to one year. It was cut to one day.
+- A Cache Rule with `cache: true` on a condition that is not a path is converted, if it sets no edge TTL and no cache key.
+- Where `cache: true` applies, `Authorization` is part of the cache key. Visitors with different credentials could get each other's files.
+- Cookies, language, country and device type in a cache key are converted, and so is `edge_ttl.mode: bypass_by_default`. A rule that kept these apart used to lose the difference and was only reported.
+- A path that a rewrite moves into a bypassed path is not cached.
+
+Redirects and rewrites:
+- Bulk redirects: only lists used by an enabled rule are converted. Source URLs with a scheme or an upper-case host match. Items with `subpath_matching` are reported.
+- A redirect from `http://` to `https://` becomes the viewer protocol policy. It caused a redirect loop.
+- Conditions on `http.request.uri` and `http.request.full_uri` include the query string.
+- `preserve_query_string` replaces the query string of the target URL, as on Cloudflare. A `#fragment` stays at the end.
+- Escaped characters in strings and regular expressions are handled as Cloudflare does.
+
+Origins:
+- The SSL mode decides whether CloudFront uses http or https to the origin. It used to change the viewer protocol policy. S3 website endpoints get http.
+- Several origin rules that match one request are merged. The last call to `updateRequestOrigin` cleared the earlier ones.
+- An Origin Rule that sets the Host header to the name of the new origin sends that Host. The visitor's Host was sent.
+- On an S3 site, a path that an Origin Rule sends to another host gets this host as its origin. The visitor's cookies and `Authorization` header were left out.
+- S3 origins work with rules that read the visitor's country.
+- A rule that sends requests to another S3 bucket is reported. It was dropped as unnecessary.
+
+Rules and domains:
+- Host tests with wildcards, `contains`, `starts_with`, `ends_with` and `matches`, and domains with a wildcard DNS record, select the right rules. A host with its own DNS record is not part of the wildcard domain.
+- Domains share a function only if their KeyValueStore data is the same too.
+- Rules of one Cloudflare phase see the original request, not the changes of an earlier rule in the same phase.
+- A missing `User-Agent` or `Referer` counts as "not equal" in a `ne` condition.
+- The managed security headers include `X-XSS-Protection` and `Referrer-Policy`.
+- Rules that use the continent or the EU field no longer stop the run.
+
+The report lists enabled rules that match no converted domain, removed `or` branches, rewrites into another cache behavior, and settings that an old backup doesn't contain. It also warns that CloudFront rejects self-signed and Cloudflare Origin CA certificates on the origin.
+
+The backup script saves the SSL mode, the caching level and the bulk redirect rules. The remaining Lambda@Edge code is gone from the generator and the Terraform module.
+
+New `test/test_cdn_semantics.py` converts small configurations and runs the generated functions on sample requests.
+
 ## 2026-12-23
 
 The project is maintained again. The archive notice is gone from the README.

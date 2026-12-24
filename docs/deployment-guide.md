@@ -138,9 +138,10 @@ terraform apply
 Repeat for each domain. Deploying or changing one domain does not affect the
 others.
 
-The tool generates no Lambda@Edge functions. Cloudflare's default caching by file
-extension is not converted. If you need it, the report has an origin-response
-function that you can add by hand.
+The report lists the domains that have a function only for Cloudflare's default
+caching by file extension. If your origin sends the right `Cache-Control`, turn it
+off to save the function cost: put `cloudflare_default_caching = false` into
+`caching.auto.tfvars` in the domain folder and apply again.
 
 #### Step 4: Seed KVS data (if any)
 
