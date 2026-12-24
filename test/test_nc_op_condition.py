@@ -175,17 +175,17 @@ elif _bt_ops:
 
 # ── RHP-rehome internal producer: a security header forced to CFF by a same-header CFF writer ──
 # A static security header normally lands in the native RHP; but if a DYNAMIC set for the SAME
-# header also exists (one-writer-per-header), the static one is REHOMED to a viewer-response CFF.
+# header comes first, the static one is REHOMED to a viewer-response CFF.
 # Prove the rehomed op carries a valid LoweredValue and runs.
 _DC46c = {"hostname": "rh.example.com", "apex_domain": "example.com", "origin_type": "custom",
           "origin_content": "o.net", "sanitized_name": "rh_example_com"}
 _ir46rh = _pre.process_domain("rh.example.com", _DC46c,
     {"response_header": [
         {"id": "s1", "enabled": True, "expression": "true", "action": "rewrite",
-         "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set", "value": "SAMEORIGIN"}}}},
-        {"id": "s2", "enabled": True, "expression": "true", "action": "rewrite",
          "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set",
-             "expression": "http.host"}}}}]},
+             "expression": "http.host"}}}},
+        {"id": "s2", "enabled": True, "expression": "true", "action": "rewrite",
+         "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set", "value": "SAMEORIGIN"}}}}]},
     {}, {}, {})
 _rh_ops = [_js44.loads(_js44.dumps(o)) for b in _ir46rh["cache_behaviors"]
            for o in b.get("viewer_response_ops", [])
@@ -333,17 +333,17 @@ _DC51 = {"hostname": "rh2.example.com", "apex_domain": "example.com", "origin_ty
          "origin_content": "o.net", "sanitized_name": "rh2_example_com"}
 _ir51 = _pre.process_domain("rh2.example.com", _DC51,
     {"response_header": [
-        {"id": "st", "enabled": True, "expression": "true", "action": "rewrite",
-         "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set", "value": "SAMEORIGIN"}}}},
         {"id": "dy", "enabled": True, "expression": "true", "action": "rewrite",
-         "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set", "expression": "http.host"}}}}]},
+         "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set", "expression": "http.host"}}}},
+        {"id": "st", "enabled": True, "expression": "true", "action": "rewrite",
+         "action_parameters": {"headers": {"X-Frame-Options": {"operation": "set", "value": "SAMEORIGIN"}}}}]},
     {}, {}, {})
 _rh_claims = [c for c in _ir51["_claims"] if c["status"] != "NON_CONVERTIBLE"]
 check("#51 rehomed static + dynamic X-Frame-Options are BOTH LOSSY (none EXACT)",
       _rh_claims and all(c["status"] == "LOSSY_WITH_WARNING" for c in _rh_claims),
       f"statuses={[c['status'] for c in _rh_claims]}")
 check("#51 the rehome/response claims all carry the shared viewer-response gap reason",
-      _rh_claims and all("viewer-response CloudFront Function" in (c.get("reason") or "")
+      _rh_claims and all("viewer-response function" in (c.get("reason") or "")
                          for c in _rh_claims),
       f"reasons={[(c.get('reason') or '')[:40] for c in _rh_claims]}")
 

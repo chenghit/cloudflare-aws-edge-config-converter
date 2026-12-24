@@ -95,10 +95,10 @@ check("#25 un-converted serve_stale is NOT in any EXACT claim",
 # (6) RHP re-homed to a viewer op does NOT re-enter the native channel (no double-claim,
 # artifact is cff: not native:).
 _ir25r = _pd25({"response_header": [
+    {"id": "h2", "enabled": True, "expression": 'http.referer contains "x"', "action": "rewrite",
+     "action_parameters": {"headers": {"Strict-Transport-Security": {"operation": "remove"}}}},
     {"id": "h", "enabled": True, "expression": "true", "action": "rewrite",
-     "action_parameters": {"headers": {"Strict-Transport-Security": {"operation": "set", "value": "max-age=1"}}}},
-    {"id": "h2", "enabled": True, "expression": "true", "action": "rewrite",
-     "action_parameters": {"headers": {"Strict-Transport-Security": {"operation": "remove"}}}}]})
+     "action_parameters": {"headers": {"Strict-Transport-Security": {"operation": "set", "value": "max-age=1"}}}}]})
 _hsts_arts = [a for c in _ir25r["_claims"] if any("Strict-Transport-Security" in k[2] for k in c["source_keys"])
               for a in c["artifact_ids"]]
 check("#25 re-homed RHP header -> cff artifact (NOT native), no double-entry",
@@ -287,14 +287,15 @@ def _pd28(r):
     return _pre.process_domain("shop.example.com", _DC28, r, {}, {}, {})
 
 
-# (F1a) Permissions-Policy is NOT RHP-emittable → NON_CONVERTIBLE (not EXACT-into-empty-RHP),
-# and it must NOT populate security_headers.
+# (F1a) Permissions-Policy has no field of its own in a response headers policy, so it is a custom header.
 _ir28pp = _pd28({"response_header": [{"id": "pp", "enabled": True, "expression": "true",
     "action": "rewrite", "action_parameters": {"headers": {
         "Permissions-Policy": {"operation": "set", "value": "geolocation=()"}}}}]})
 _ppc = _unit_claim(_ir28pp, "pp")
-check("#28 Permissions-Policy -> NON_CONVERTIBLE (RHP can't emit it)",
-      _ppc and _ppc["status"] == "NON_CONVERTIBLE")
+check("#28 Permissions-Policy -> EXACT, a custom header of the policy",
+      _ppc and _ppc["status"] == "EXACT"
+      and _ir28pp["cache_behaviors"][0]["response_headers_policy"]["custom_headers"]
+      == [{"name": "Permissions-Policy", "value": "geolocation=()", "operation": "set"}])
 check("#28 Permissions-Policy does NOT populate security_headers",
       not _ir28pp["cache_behaviors"][0]["response_headers_policy"]["security_headers"])
 
@@ -621,15 +622,12 @@ print("== FINDING (spine) 31: field-presence routing / exact CORS names / dorman
 # ── finding 1: empty / non-string value goes THROUGH the capability, not past it ───
 # A security-header `set` with an EMPTY value must reach parse() and NC — the old truthiness
 # gate (`value and ...`) let "" slip past into a plain CFF EXACT. One case per security family
-# plus Permissions-Policy; CORS empty is carried (LOSSY), never EXACT.
+# CORS empty is carried (LOSSY), never EXACT.
 for _nm in ("Strict-Transport-Security", "Content-Security-Policy", "Referrer-Policy",
             "X-Frame-Options", "X-XSS-Protection", "X-Content-Type-Options"):
     _c = _unit_claim(_rh31(_nm, {"operation": "set", "value": ""}), "h")
     check(f"#31 {_nm} empty value -> NON_CONVERTIBLE (reaches parser, not CFF EXACT)",
           (_c or {}).get("status") == "NON_CONVERTIBLE", f"got {(_c or {}).get('status')}")
-check("#31 Permissions-Policy empty value -> NON_CONVERTIBLE",
-      (_unit_claim(_rh31("Permissions-Policy", {"operation": "set", "value": ""}), "h") or {})
-      .get("status") == "NON_CONVERTIBLE")
 # a non-string value on a security header is NC too (parse() rejects non-str).
 check("#31 HSTS non-string value (123) -> NON_CONVERTIBLE",
       (_unit_claim(_rh31("Strict-Transport-Security", {"operation": "set", "value": 123}), "h") or {})
@@ -648,17 +646,9 @@ check("#31 empty CORS value is carried verbatim on the viewer op (round-26: Lowe
           for b in _ir31ce["cache_behaviors"] for o in b["viewer_response_ops"]))
 
 # ── finding 3: CORS classification is EXACT membership, not an access-control- prefix ──
-# An unknown Access-Control-* header is NOT a CORS header: it's a plain custom header (settable
-# via CFF, EXACT — CloudFront's control-plane CORS denylist is the six known names, not a
-# prefix), so it must NOT get the CORS LOSSY treatment.
-_ir31bogus = _rh31("Access-Control-Bogus", {"operation": "set", "value": "x"})
-# An unknown Access-Control-* header is NOT CORS — it's a plain custom response header. It's still
-# LOSSY (round-27 finding 5: every viewer-response CFF has the error-response gap), but its reason
-# must NOT be the CORS-specific one (no cors_config / custom_headers_config mention).
-_c31bogus = _unit_claim(_ir31bogus, "h") or {}
-check("#31 unknown Access-Control-Bogus is NOT classified CORS (plain custom header, LOSSY not CORS-reason)",
-      _c31bogus.get("status") == "LOSSY_WITH_WARNING" and "cors_config" not in (_c31bogus.get("reason") or ""),
-      f"got status={_c31bogus.get('status')} reason={_c31bogus.get('reason')!r}")
+# The policy accepts an unknown Access-Control-* name as a custom header.
+_c31bogus = _unit_claim(_rh31("Access-Control-Bogus", {"operation": "set", "value": "x"}), "h") or {}
+check("#31 unknown Access-Control-Bogus is NOT classified CORS", _c31bogus.get("status") == "EXACT", _c31bogus)
 # each of the six real CORS names IS classified CORS (LOSSY).
 for _cn in ("Access-Control-Allow-Origin", "Access-Control-Allow-Methods",
             "Access-Control-Allow-Headers", "Access-Control-Allow-Credentials",
@@ -671,7 +661,7 @@ for _cn in ("Access-Control-Allow-Origin", "Access-Control-Allow-Methods",
 # _apply_native_effect must NOT silently apply a re-added rhp_cors effect via the old EXACT
 # mapping — it raises LedgerError so re-enabling native CORS is a deliberate group-level change.
 _beh31 = {"cache_policy": {"ttl": {"min": 0, "default": 7200, "max": 86400}},
-          "response_headers_policy": {"cors": None, "security_headers": {}, "custom_headers": []}}
+          "response_headers_policy": {"cors": None, "security_headers": {}, "custom_headers": [], "remove_headers": []}}
 check("#31 rhp_cors native effect is a hard LedgerError (dormant path, no silent EXACT reuse)",
       _raises_ledger(lambda: _pre._apply_native_effect(
           _beh31, "rhp_cors", {"name": "Access-Control-Allow-Origin", "value": "*"})) is not None)

@@ -125,8 +125,9 @@ model decision instead of guessing; grep within the file for the specifics.
 | Per-rule conversion + non-convertible decisions | `cdn_rule_processors.py` |
 | Host routing, behavior placement, cache decision per behavior, origin protocol, bulk redirect lists | `cdn-preprocess.py` |
 | Policy dedup, final IR, warnings and counts (`ir/cdn_summary.json`) | `cdn-finalize.py` |
-| `migration-report.html` | `generate-report.py`, `report_cdn.py`, `report_blocks.py` |
+| `migration-report.html` | `generate-report.py`, `report_risks.py` (what a warning means for the user), `report_cdn.py` (appendix), `report_blocks.py` |
 | Condition/action → CFF JS | `cdn-generate-js.py` |
+| Event object a CFF receives (cookies are in `request.cookies` and `response.cookies`, not in `headers`) | `cff-event-structure.json` |
 | Distribution `main.tf`; **custom ORP attached to every behavior** | `cdn-generate-tf-scaffold.py` |
 | Shared cache/ORP/response-header policies | `cdn-generate-shared-policies.py` |
 | IR structural checks (incl. ORP-header consistency) | `cdn-validate-chunk.py` / `cdn-validate-final.py` |

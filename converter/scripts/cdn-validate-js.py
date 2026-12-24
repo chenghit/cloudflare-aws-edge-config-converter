@@ -237,6 +237,12 @@ def _broken_output_signatures(*js_sources):
         issues.append("rewrite emits empty request.uri")
     if "no CloudFront source for" in combined:
         issues.append("unresolved Cloudflare field leaked into JS")
+    for body in re.findall(r"^  function \w+\(.*?^  }$", combined, re.S | re.M):
+        if re.search(r"\b(request|response|event)\b", body):
+            issues.append("a helper function uses a variable of the handler, which fails in CloudFront "
+                          "when the handler has an `await`")
+    if re.search(r"""headers(\[(['"])(set-)?cookie\2|\.cookie(?![\w$-]))""", combined):
+        issues.append("cookies used through `headers`, CloudFront Functions have them in `cookies`")
     return issues
 
 

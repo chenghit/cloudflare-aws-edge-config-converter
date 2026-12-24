@@ -10,6 +10,8 @@ Run: python3 test_dynamic_values.py   (exit 0 = all pass)
 """
 import importlib.util
 import os
+import shutil
+import subprocess
 import sys
 
 # Production scripts live in converter/scripts/; this test lives in /test/ (a
@@ -120,10 +122,10 @@ check("static rewrite emits real uri", emit(op),
 print("== #3-#6 bare-field dynamic values ==")
 op = first_op(_proc.process_redirect_rule(redirect_rule("true", target_expr="http.request.uri"), {}, ""))
 check("bare-field redirect resolves accessor", emit(op),
-      expect_substr="value: _uri()", forbid_substr="'http.request.uri'")
+      expect_substr="value: _uri(request)", forbid_substr="'http.request.uri'")
 op = first_op(_proc.process_rewrite_rule(rewrite_rule("true", path_expr="http.request.uri"), {}, ""))
 check("bare-field rewrite resolves accessor", emit(op),
-      expect_substr="request.uri = _uri()", forbid_substr="'http.request.uri'")
+      expect_substr="request.uri = _uri(request)", forbid_substr="'http.request.uri'")
 # round-21: a bare ip.src has result type `ip`, not string — Cloudflare requires to_string(ip.src)
 # to use it as a header value. The bare form is now NON_CONVERTIBLE; the wrapped form converts.
 op = first_op(_proc.process_request_header_transform(
@@ -217,9 +219,9 @@ print("== #1 full_uri (contains/eq/no-scheme wildcard) -> real match, not false 
 check("full_uri contains reconstructs URL", redirect_cond_js('http.request.full_uri contains "/admin"'),
       expect_substr="request.headers.host.value", forbid_substr="false")
 check("full_uri eq reconstructs URL", redirect_cond_js('http.request.full_uri eq "https://x.com/p"'),
-      expect_substr=".value + _uri()", forbid_substr="false")
+      expect_substr=".value + _uri(request)", forbid_substr="false")
 check("full_uri no-scheme wildcard reconstructs URL", redirect_cond_js('http.request.full_uri wildcard "*/admin/*"'),
-      expect_substr=".value + _uri()", forbid_substr="=== 'false'")
+      expect_substr=".value + _uri(request)", forbid_substr="=== 'false'")
 check("full_uri scheme wildcard still host/path split (control)",
       redirect_cond_js('http.request.full_uri wildcard "https://x.com/admin/*"'),
       expect_substr="startsWith('/admin/')")
@@ -380,7 +382,7 @@ print("== #8 redirect preserve_query_string appends incoming query ==")
 op = first_op(_proc.process_redirect_rule(
     redirect_rule("true", target_url="https://x.com/new", status=301, preserve_qs=True), {}, ""))
 js = req_js(op)
-check("preserve_qs appends _qs(request.querystring)", js, expect_substr="_qs(request.querystring)")
+check("preserve_qs appends _qs(request)", js, expect_substr="_qs(request)")
 check("preserve_qs replaces the target's own query", js, expect_substr=".split('?')[0]")
 op = first_op(_proc.process_redirect_rule(
     redirect_rule("true", target_url="https://x.com/new", status=301), {}, ""))
@@ -904,18 +906,10 @@ check("W-C1c-robust uri.args[mode] in {set} carries name",
       _cjs('http.request.uri.args["mode"] in {"1"}'),
       expect_substr="request.querystring['mode']", forbid_substr="querystring['']")
 
-# W-C1d: the LEGAL array forms Cloudflare actually uses — `headers["x"][0]` (one
-# element) and `any(headers["x"][*] ...)` — are NOT structured by our parser; they
-# must NOT be silently dropped. Round 3 found the old behavior WAS silent: the
-# parser deferred to raw, the processor emitted a plain op with a raw_expression,
-# and the generator then dropped the guarded action leaving only a
-# `// NON_CONVERTIBLE` comment that neither the JS validator nor
-# the migration report surfaced. Fix: _resolve_unmappable_in_condition now reports
-# a raw condition the full parser can't structure as NON_CONVERTIBLE, so it lands
-# in the report instead of vanishing. Assert at the PROCESSOR level (the true
-# fail-visible signal), not just that the parser returned raw.
-for _legal in ('http.request.headers["x"][0] eq "1"',
-               'any(http.request.headers["x"][*] eq "1")'):
+# W-C1d: conditions that don't parse (another index than 0, all()) must be reported by every
+# processor, never dropped or applied without the condition.
+for _legal in ('http.request.headers["x"][1] eq "1"',
+               'all(http.request.headers["x"][*] eq "1")'):
     _c, _raw = _parser.parse_expression(_legal)
     check(f"W-C1d {_legal[:34]}… -> parser defers to raw",
           "raw" if (_c is None and _raw) else f"structured:{_c}", expect_substr="raw")
@@ -943,7 +937,7 @@ check("W-C1d control: host-gated header transform stays a real op (no over-repor
 # transform — incl. the two that DON'T route through _screen_unmappable
 # (compression, cloud connector), which also silently dropped an unstructurable
 # gate before. Assert both mark it non_convertible.
-_unp = 'http.request.headers["x"][0] eq "1"'
+_unp = 'http.request.headers["x"][1] eq "1"'
 def _nc(res):
     rl = res if isinstance(res, list) else [res]
     return "non_convertible" if any(isinstance(r, dict) and r.get("type") == "non_convertible" for r in rl) else str([r.get("type") for r in rl])
@@ -1412,9 +1406,10 @@ check("bypass parse: cookies[x] -> cookie_named existence", str(c2),
       expect_substr="'field': 'cookie_named'")
 check("bypass parse: cookies[x] carries cookie_name", str(c2), expect_substr="'cookie_name': 'wp-settings'")
 c3, r3 = _pc('any(http.request.cookies["app"][*] == "test")')
-# value-comparison form is unsupported -> falls to raw (non-convertible), never silently parsed
-check("bypass parse: any([*]==v) value form -> raw (not structured)",
-      f"cond={c3} raw={'yes' if r3 else 'no'}", expect_substr="cond=None raw=yes")
+check("bypass parse: any([*]==v) -> any value", str(c3), expect_substr="'element': 'any'")
+c4, r4 = _pc('any(http.request.cookies["app"][*] == "test" or http.request.cookies["app"][*] == "b")')
+check("bypass parse: any() with more than one comparison -> raw",
+      f"cond={c4} raw={'yes' if r4 else 'no'}", expect_substr="cond=None raw=yes")
 
 # -- JS: cookie condition rendering --
 def _cjs(expr):
@@ -1485,7 +1480,7 @@ def _bypass_cond_js(expr):
     return _gen.condition_to_js(c, "cff") if c else "PARSE_FAILED"
 check("bypass non-cookie: querystring substring (?test=true)",
       _bypass_cond_js('http.request.uri.query contains "test=true"'),
-      expect_substr="_qs(request.querystring).includes('test=true')")
+      expect_substr="_qs(request).includes('test=true')")
 check("bypass non-cookie: named query arg value",
       _bypass_cond_js('http.request.uri.args["test"] eq "true"'),
       expect_substr="request.querystring['test'] !== undefined && request.querystring['test'].value === 'true'")
@@ -1511,15 +1506,49 @@ for _e, _lbl in [('http.request.headers["x-bypass"] eq "1"', "header value"),
     check(f"bypass placement: {_lbl} -> cache_bypass op (not non_conv)",
           f"ops={_ops} nc={_nc}", expect_substr="ops=['cache_bypass'] nc=0")
 
-# -- the any(...[*]==v) form must NOT silently become a whole-behavior
-#    CachingDisabled (that over-bypasses the entire distribution) — it's
-#    non_convertible until value-form support lands. --
+# -- any(...[*]==v) is a per-request bypass, never CachingDisabled for the behavior --
 _ir_any = _place_bypass('any(http.request.uri.args["test"][*] == "true")')
 _any_cd = any(b["cache_policy"].get("caching_disabled") for b in _ir_any["cache_behaviors"])
 _any_nc = sum(len(b["non_convertible"]) for b in _ir_any["cache_behaviors"])
-check("bypass any([*]==v): non_convertible, NOT silent CachingDisabled",
-      f"caching_disabled={_any_cd} non_convertible={_any_nc}",
-      expect_substr="caching_disabled=False non_convertible=1")
+check("bypass any([*]==v): per request", f"caching_disabled={_any_cd} non_convertible={_any_nc}",
+      expect_substr="caching_disabled=False non_convertible=0")
+
+print("== named header / cookie / query arg values: run the generated condition ==")
+# Missing value: only `ne` is true (Cloudflare docs, "Missing values").
+_H, _A, _C = 'http.request.headers["X"]', 'http.request.uri.args["a"]', 'http.request.cookies["s"]'
+_VALUES = """{none: null, one: {value: '1'}, two: {value: '2'},
+ multi: {value: '2', multiValue: [{value: '2'}, {value: '1'}]}, empty: {value: ''}}"""
+_CASES = [  # none one two multi empty
+    (f'{_H}[0] eq "1"', "01000"), (f'{_H}[0] ne "1"', "10111"), (f'not {_H}[0] eq "1"', "10111"),
+    (f'not {_H}[0] ne "1"', "01000"), (f'any({_H}[*] eq "1")', "01010"), (f'any({_H}[*] ne "1")', "00111"),
+    (f'not any({_H}[*] eq "1")', "10101"), (f'not any({_H}[*] ne "1")', "11000"),
+    (f'{_A}[0] in {{"1" "3"}}', "01000"), (f'not {_A}[0] in {{"1" "3"}}', "10111"),
+    (f'any(lower({_C}[*])[*] contains "1")', "01010"), (f'starts_with({_C}[0], "2")', "00110"),
+    (f'any(starts_with({_A}[*], "1"))', "01010"), (f'len({_A}[0]) gt 0', "01110"),
+    (f'{_C}[0] matches "^[12]$"', "01110"), (f'any({_C}[*] wildcard "1*")', "01010"), (f'len({_A}) gt 1', "00010")]
+if shutil.which("node"):
+    _js = "const V = " + _VALUES + ";\n" + "\n".join(
+        "console.log(Object.values(V).map(v => { const request = {headers: v ? {x: v} : {}, cookies: v ? {s: v} : {}, "
+        "querystring: v ? {a: v} : {}}; return (" + _gen.condition_to_js(_pc(e)[0]) + ") ? 1 : 0; }).join(''));"
+        for e, _ in _CASES)
+    _got = subprocess.run(["node", "-e", _js], capture_output=True, text=True).stdout.split()
+    for (_e, _want), _g in zip(_CASES, _got + [""] * len(_CASES)):
+        check(_e, _g, expect_substr=_want)
+check("headers[\"host\"][0] is the host", str(_pc('http.request.headers["Host"][0] eq "a.com"')[0]),
+      expect_substr="'field': 'host'")
+for _e, _want in (('http.request.headers["Cookie"][0] contains "a"', "{'field': 'cookie', 'op': 'contains', 'value': 'a'}"),
+                  ('len(http.request.headers["cookie"]) > 0', "{'field': 'cookie', 'op': 'ne', 'value': ''}"),
+                  ('not http.request.headers["cookie"]', "{'field': 'cookie', 'op': 'not_ne', 'value': ''}")):
+    check(f"{_e} -> http.cookie", str(_pc(_e)[0]), expect_substr=_want)
+check("headers[cookie] exists: rendered", _gen.condition_to_js(_pc('http.request.headers["cookie"]')[0]),
+      expect_substr="_cookieStr(request.cookies)", forbid_substr="headers")
+for _e in ('len(http.request.headers["cookie"]) eq 2', f'{_H}[*] eq "1"', f'any({_H}[0] eq "1")', f'{_H}[0]'):
+    check(f"{_e} -> raw", str(_pc(_e)[0]), expect_substr="None")
+
+print("== folder and Terraform names ==")
+_n = _pre._unique_names(["a-b.ex.com", "a.b.ex.com", "c-d.ex.com"])
+check("same name: only the one with a dash changes", str(_n), expect_substr="'a.b.ex.com': 'a_b_ex_com', 'c-d.ex.com': 'c_d_ex_com'")
+check("same name: the names differ", str(len(set(_n.values()))), expect_substr="3")
 
 # -- whitelist single-source-of-truth: the buster header the codegen writes is the
 #    same one the cache policy whitelists (can't drift — the ORP split-brain lesson) --

@@ -345,7 +345,7 @@ Run this once after the last pipeline, also when a pipeline ended with `BLOCKED`
 python3 "$REPO/converter/scripts/generate-report.py" "$OUT"
 ```
 
-It writes `$OUT/migration-report.html` for whichever of WAF and CDN has output. The page contains the results, everything that needs attention, and deployment steps that fit this configuration. Never write your own deployment commands. If a pipeline runs again, run this script again.
+It writes `$OUT/migration-report.html` for whichever of WAF and CDN has output. The page starts with the status and the risks to handle, the worst first. After that come decisions for the user, deployment steps that fit this configuration, and an appendix with the full tables. Never write your own deployment commands. If a pipeline runs again, run this script again.
 
 **Step 4b: Translate the report (users who do not work in English)**
 
@@ -361,6 +361,7 @@ Open with the path of the page (the translated one if there is one). Then summar
 - WAF: how many rules were converted, partly converted and not converted. Name the partly converted rules, because they match different traffic than on Cloudflare
 - WAF: WebACLs above 1,500 WCU (extra charges) or above 5,000 (cannot be deployed)
 - CDN: domains converted, and every domain that was excluded, skipped or failed (`SIZE_EXCEEDED`), with the reason
+- The risks under "Visitors can get data of other visitors" and "Pages or APIs can stop working", each with its fix. Do not leave any of these out
 - What the user has to do before deployment, for example ACM certificates or quota increases
 
 If the user asked only for an analysis, stop there. Otherwise point to the "Deploy" section of the page. All its commands run from `$OUT`. WAF is deployed before CDN.

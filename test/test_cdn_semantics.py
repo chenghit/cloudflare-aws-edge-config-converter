@@ -6,8 +6,7 @@ its docs, written by hand). The full CDN pipeline converts the rule. The request
 then goes through the generated output: viewer protocol policy, behavior choice,
 the attached function (run in node with a KeyValueStore stub), and the cache key.
 
-Not covered: anything only real CloudFront can show (runtime limits, origin
-errors).
+Not covered: anything only real CloudFront can show, such as runtime limits.
 
 Run: python3 test/test_cdn_semantics.py [name ...]   (exit 0 = all pass)
 Optional names select configs from CONFIGS. Needs node. Without it the test is
@@ -73,6 +72,10 @@ def rewrite(name, expr, **uri):
 
 def set_header(name, expr, header, value):
     return rule(name, expr, {"headers": {header: {"operation": "set", "value": value}}}, "rewrite")
+
+
+def remove_header(name, expr, header):
+    return rule(name, expr, {"headers": {header: {"operation": "remove"}}}, "rewrite")
 
 
 def origin_rule(name, expr, host=None, **params):
@@ -258,7 +261,9 @@ const cf={kvs(){ if(!__d) throw new Error('"cloudfront.kvs" module is not config
   return {get:async k=>{ if(k in __d) return __d[k]; throw new Error('KeyNotFound') }, exists:async k=>k in __d} },
   updateRequestOrigin(o){ __o.push(o) }};
 %s
-handler(%s).then(r=>console.log(JSON.stringify({r,o:__o}))).catch(e=>console.log(JSON.stringify({error:String(e)})));
+const __e=%s, __raw=__e.request.raw || undefined; delete __e.request.raw;
+__e.request.rawQueryString=()=>__raw;   // undefined without a query, tested on CloudFront
+handler(__e).then(r=>console.log(JSON.stringify({r,o:__o}))).catch(e=>console.log(JSON.stringify({error:String(e)})));
 """
 _seq = [0]
 
@@ -273,6 +278,9 @@ def run_function(out, host, event_type, **event):
                   lambda m: "" if m.group(2) == "cloudfront" else f"const {m.group(1)}=require('{m.group(2)}');",
                   code, flags=re.M)
     _seq[0] += 1
+    qs = event["request"]["querystring"]
+    event["request"] = {**event["request"], "raw": event["request"].get("raw") or (
+        qs if isinstance(qs, str) else "&".join(k + "=" + v if v else k for k, v in pairs(qs))) or None}
     event = {"version": "1.0", "context": {"eventType": event_type, "requestId": f"req-{_seq[0]}"}, **event}
     p = subprocess.run(["node", "-e", STUB % (json.dumps(store), code, json.dumps(event))],
                        capture_output=True, text=True)
@@ -281,7 +289,43 @@ def run_function(out, host, event_type, **event):
     result = json.loads(p.stdout)
     if "error" in result:
         raise RuntimeError("function: " + result["error"])
+    if {"cookie", "set-cookie"} & set(result["r"].get("headers", {})):
+        raise RuntimeError("function: CloudFront rejects cookies in `headers`, they belong in `cookies`")
     return result["r"], result["o"]
+
+
+def apply_policy(out, b, response):
+    """The response headers policy of the behavior. It also runs on error responses."""
+    policy = out.policy("aws_cloudfront_response_headers_policy", b["rhp"])
+    section = lambda n: (re.search(rf"  {n}_config \{{(.*?)\n  \}}", policy, re.S) or ["", ""])[1]
+    removed = [h.lower() for h in re.findall(r'header\s*=\s*"([^"]+)"', section("remove_headers"))]
+    added = re.findall(r'header\s*=\s*"([^"]+)"\s*value\s*=\s*"([^"]*)"\s*override\s*=\s*true', section("custom_headers"))
+    return {**response, "cookies": {} if "set-cookie" in removed else response.get("cookies", {}),
+            "headers": {**{k: v for k, v in response["headers"].items() if k not in removed},
+                        **{k.lower(): {"value": v} for k, v in added}}}
+
+
+def respond(out, url, status=200, headers=None, cookies=None, method="GET", request_cookies=None, **request):
+    """(headers, cookies) the visitor gets when the origin answers with these."""
+    u = urlsplit(url)
+    b = out.behavior(u.netloc, u.path)
+    event = {"method": method, "uri": u.path, "querystring": {},
+             "cookies": {k: {"value": v} for k, v in (request_cookies or {}).items()},
+             "headers": {"host": {"value": u.netloc}, **{k: {"value": v} for k, v in request.items()}}}
+
+    def by_function(r):
+        # A viewer-response function doesn't run on origin errors.
+        if not b["response_function"] or status >= 400:
+            return r
+        return run_function(out, u.netloc, "viewer-response", viewer={"ip": "192.0.2.1"}, request=event, response=r)[0]
+
+    if b["function"]:
+        event, _ = run_function(out, u.netloc, "viewer-request", viewer={"ip": "192.0.2.1"}, request=event)
+    start = {"statusCode": status, "headers": {k: {"value": v} for k, v in (headers or {}).items()},
+             "cookies": {k: {"value": v} for k, v in (cookies or {}).items()}}
+    # CloudFront applies the policy first (tested).
+    r = by_function(apply_policy(out, b, start))
+    return tuple({k: v["value"] for k, v in r.get(part, {}).items()} for part in ("headers", "cookies"))
 
 
 def send(out, url, headers=None, cookies=None, method="GET", ip="192.0.2.1", country="US", device="desktop",
@@ -304,18 +348,17 @@ def send(out, url, headers=None, cookies=None, method="GET", ip="192.0.2.1", cou
     named = header_config(cache_policy)[1] + header_config(orp)[1]
     req_headers = {"host": host, **(headers or {}), **{k: v for k, v in geo.items() if k in named}}
     request = {"method": method, "uri": path, "headers": {k: {"value": v} for k, v in req_headers.items()},
-               "querystring": {k: {**v[0], **({"multiValue": v} if len(v) > 1 else {})} for k, v in query.items()},
+               "raw": u.query, "querystring": {k: {**v[0], **({"multiValue": v} if len(v) > 1 else {})} for k, v in query.items()},
                "cookies": {k: {"value": v} for k, v in (cookies or {}).items()}}
     origins = []
     if b["function"]:
         request, origins = run_function(out, host, "viewer-request", viewer={"ip": ip}, request=request)
         if "statusCode" in request:
             return {"status": request["statusCode"], "location": request["headers"]["location"]["value"]}
-    response_headers = {}
+    response = apply_policy(out, b, {"statusCode": 200, "headers": {}})
     if b["response_function"]:
-        response, _ = run_function(out, host, "viewer-response", viewer={"ip": ip}, request=request,
-                                   response={"statusCode": 200, "headers": {}})
-        response_headers = {k: v["value"] for k, v in response["headers"].items()}
+        response, _ = run_function(out, host, "viewer-response", viewer={"ip": ip}, request=request, response=response)
+    response_headers = {k: v["value"] for k, v in response["headers"].items()}
     qs = request["querystring"]
     if isinstance(qs, str):   # the runtime accepts a string too
         qs = {k: {"value": v} for k, _, v in (x.partition("=") for x in qs.split("&") if x)}
@@ -331,7 +374,8 @@ def send(out, url, headers=None, cookies=None, method="GET", ip="192.0.2.1", cou
     if not cache_policy and b["cache"] != CACHING_DISABLED:
         raise RuntimeError(f"unknown cache policy {b['cache']}")
     return {"uri": request["uri"] + ("?" + "&".join(k + "=" + v if v else k for k, v in qs) if qs else ""),
-            "headers": got, "origins": origins, "key": key, "ttl": ttl, "response_headers": response_headers}
+            "headers": got, "origins": origins, "key": key, "ttl": ttl,
+            "cookies": {k: v["value"] for k, v in request["cookies"].items()}, "response_headers": response_headers}
 
 
 # ---- Checks --------------------------------------------------------------
@@ -384,7 +428,11 @@ def reaches(label, name, url, host, host_header=None, **kw):
 
 
 def not_reported(label, name, word):
-    check(label, lambda: (word not in OUT[name].report(), f"{word} is in the report"))
+    # Not in the lists of what isn't converted. The cookie risk names converted Cache Rules too.
+    def fn():
+        text = OUT[name].report()
+        return word not in text[text.rindex("Settings that were not converted"):], f"{word} is in the report"
+    check(label, fn)
 
 
 def reported(label, name, *words):
@@ -540,6 +588,37 @@ CONFIGS = {
         set_header("q", 'http.request.uri contains "q=1"', "X-Q", "1"),
         set_header("full", 'http.request.full_uri contains "?q=1"', "X-Full", "1"),
         set_header("path", 'http.request.uri.path eq "/a"', "X-Path", "1")]}),
+    "cookie_headers": dict(rules={
+        "reqh": [remove_header("req", 'starts_with(http.request.uri.path, "/static/")', "Cookie"),
+                 set_header("later", 'http.cookie contains "sid="', "X-Sid", "1")],
+        "cache": [cache("all", "true", True), cache("sid", 'http.cookie contains "sid="', False)]}),
+    "cookie_value": dict(rules={"redirect": [
+        redirect("value", 'http.request.uri.path eq "/value"', dynamic=f'concat("{T}/?c=", http.cookie)')]}),
+    "remove_response": dict(rules={"resph": [
+        remove_header("powered", "true", "X-Powered-By"),
+        remove_header("cookies", 'starts_with(http.request.uri.path, "/static/")', "Set-Cookie"),
+        remove_header("cond", 'http.referer contains "partner"', "Set-Cookie"),
+        remove_header("x-a", "true", "X-A"), set_header("x-a-set", 'http.request.uri.path eq "/set"', "X-A", "new"),
+        set_header("x-b-set", 'http.request.uri.path eq "/set"', "X-B", "new"), remove_header("x-b", "true", "X-B")]}),
+    "set_cookie": dict(rules={"resph": [
+        set_header("sc", 'http.request.uri.path eq "/set"', "Set-Cookie", "a=b; Path=/; Secure")]}),
+    "static_headers": dict(rules={"resph": [
+        set_header("env", "true", "X-Env", "prod"), set_header("docs", 'http.request.uri.path eq "/docs"', "X-Env", "docs"),
+        set_header("agent", 'http.referer contains "partner"', "X-Partner", "1")]},
+        zone={"Managed-Transforms": {"managed_request_headers": [], "managed_response_headers": [
+            {"id": "remove_x-powered-by_header", "enabled": True}]}}),
+    "rewritten_headers": dict(rules={
+        "rewrite": [rewrite("blog", 'starts_with(http.request.uri.path, "/blog/")', path={"value": "/api/x"}),
+                    rewrite("home", 'http.request.uri.path eq "/"', path={"value": "/index.html"})],
+        "resph": [remove_header("a", 'starts_with(http.request.uri.path, "/api/")', "X-A"),
+                  set_header("b", 'starts_with(http.request.uri.path, "/api/")', "X-B", "1"),
+                  remove_header("c", 'starts_with(http.request.uri.path, "/blog/")', "X-C"),
+                  set_header("robots", 'http.request.uri.path eq "/index.html"', "X-Robots-Tag", "noindex"),
+                  set_header("frame", 'http.request.uri.path eq "/index.html"', "X-Frame-Options", "DENY"),
+                  set_header("docs", 'starts_with(http.request.uri.path, "/docs/")', "X-Docs", "1")]}),
+    "raw_query": dict(rules={"redirect": [
+        redirect("exact", 'http.request.uri.query eq "z=1&2=x&flag"', T + "/exact"),
+        redirect("keep", 'http.request.uri.path eq "/keep"', T + "/n", keep_query=True)]}),
     "wildcard_error": dict(hosts=("*.ex.com",), rules={"error": [
         rule("e503", "http.response.code eq 503", {"status_code": 200}, "serve_error")]}),
     "wildcard_and_www": dict(hosts=("*.ex.com", "www.ex.com"), dns_only=("mail.ex.com",), rules={
@@ -621,7 +700,7 @@ def checks_https():
     for n in ("to_https", "to_https_ssl"):
         goes_to(f"5 {n}: HTTPS request isn't redirected", n, W + "/s/1?a=2", "/s/1?a=2")
         goes_to(f"control: {n}: HTTP request is redirected", n, "http://www.ex.com/s/1?a=2", W + "/s/1?a=2")
-        reported(f"5 {n}: rule is converted", n, "All settings the converter reads were converted")
+        reported(f"5 {n}: rule is converted", n, "All settings were converted")
     goes_to("5 other http:// rule doesn't change HTTPS", "http_promo", W + "/t/1", "/t/1")
     reported("5 other http:// rule is reported", "http_promo", "promo-rule")
     goes_to("13 ssl rule: visitors still go to HTTPS", "ssl_rule", "http://www.ex.com/", W + "/")
@@ -824,6 +903,63 @@ def checks_response():
     header("control: response rule: path", "/a?q=1", "x-path", "1")
 
 
+def checks_cookie_headers():
+    n, sid = "cookie_headers", {"cookies": {"sid": "1"}}
+    to_origin = lambda url: lambda: send(OUT[n], W + url, **sid)["cookies"]
+    equals("remove Cookie: the origin gets none", to_origin("/static/a"), {})
+    equals("control: cookies on another path", to_origin("/a"), {"sid": "1"})
+    has_header("a later header rule sees the original cookies", n, W + "/static/a", "x-sid", "1", **sid)
+    cached("a cache rule doesn't see a removed cookie", n, ("/static/a", sid), ("/static/a", sid), 7200)
+    cached("control: a cache rule sees the cookie on another path", n, ("/a", sid), ("/a", sid), False)
+    goes_to("http.cookie as a value", "cookie_value", W + "/value", T + "/?c=sid=1", **sid)
+
+
+def checks_response_removal():
+    n, sent = "remove_response", dict(headers={"x-powered-by": "PHP", "server": "nginx"}, cookies={"sid": "1"})
+    get = lambda url, i, **kw: lambda: respond(OUT[n], W + url, **{**sent, **kw})[i]
+    for status in (200, 404):
+        equals(f"remove a response header, status {status}", get("/a", 0, status=status), {"server": "nginx"})
+        equals(f"remove a response header, other path, status {status}", get("/static/a", 0, status=status), {"server": "nginx"})
+        equals(f"remove Set-Cookie on a path, status {status}", get("/static/a", 1, status=status), {})
+    equals("control: Set-Cookie on another path", get("/a", 1), {"sid": "1"})
+    equals("remove Set-Cookie on a condition", get("/a", 1, referer="https://partner.ex.net/"), {})
+    header = {"x-a": "old", "x-b": "old"}
+    equals("remove a header, then set it", lambda: get("/set", 0, headers=header)().get("x-a"), "new")
+    equals("set a header, then remove it", lambda: get("/set", 0, headers=header)().get("x-b"), None)
+    equals("control: remove without the set", get("/a", 0, headers=header), {})
+    equals("set Set-Cookie replaces all cookies",
+           lambda: respond(OUT["set_cookie"], W + "/set", cookies={"sid": "1", "a": "0"})[1], {"a": "b"})
+    equals("control: set Set-Cookie, other path",
+           lambda: respond(OUT["set_cookie"], W + "/a", cookies={"sid": "1"})[1], {"sid": "1"})
+
+
+def checks_static_headers():
+    n = "static_headers"
+    for status in (200, 404):
+        get = lambda path, s=status, **kw: lambda: respond(OUT[n], W + path, status=s, **kw)[0]
+        equals(f"set a fixed response header, status {status}", get("/a"), {"x-env": "prod"})
+        equals(f"a later rule for a path wins, status {status}", get("/docs"), {"x-env": "docs"})
+        equals(f"managed transform removes X-Powered-By, status {status}",
+               get("/docs", headers={"x-powered-by": "PHP"}), {"x-env": "docs"})
+    equals("control: set a header on a condition",
+           lambda: respond(OUT[n], W + "/docs", referer="https://partner.ex.net/")[0], {"x-env": "docs", "x-partner": "1"})
+
+
+def checks_rewritten():
+    n, sent = "rewritten_headers", {"x-a": "1", "x-c": "1"}
+    get = lambda path, **kw: lambda: respond(OUT[n], W + path, headers=sent, **kw)[0]
+    equals("header rules see the rewritten path", get("/blog/1"), {"x-b": "1", "x-c": "1"})
+    equals("control: header rule on its own path", get("/api/1"), {"x-b": "1", "x-c": "1"})
+    equals("header rule for a rewritten home page", get("/"), {**sent, "x-robots-tag": "noindex", "x-frame-options": "DENY"})
+    equals("control: other path", get("/a"), sent)
+    equals("control: a path without rewrites keeps the policy", get("/docs/1", status=404), {**sent, "x-docs": "1"})
+
+
+def checks_raw_query():
+    goes_to("the query keeps its order", "raw_query", W + "/keep?b=1&2=x&flag&e=", T + "/n?b=1&2=x&flag&e=")
+    goes_to("a condition sees the original query", "raw_query", W + "/a?z=1&2=x&flag", T + "/exact")
+
+
 def checks_fragment():
     goes_to("9 fragment stays at the end", "fragment", W + "/f?q=1", T + "/d?q=1#sec")
     goes_to("9 fragment stays at the end, bulk", "fragment", W + "/g?q=1", T + "/d?q=1#sec")
@@ -833,7 +969,10 @@ def checks_fragment():
 CHECKS = {
     checks_origins: ["or_two_headers", "origins", "s3_origins", "connector", "key_headers"], checks_or: ["or_other_host", "nested_or"], checks_cache_rules: ["rewrite_bypass", "cache_true", "cache_key"],
     checks_wildcard_settings: ["wildcard_error", "wildcard_and_www"], checks_response: ["response_uri"],
-    checks_fragment: ["fragment"],
+    checks_fragment: ["fragment"], checks_cookie_headers: ["cookie_headers", "cookie_value"],
+    checks_static_headers: ["static_headers"],
+    checks_rewritten: ["rewritten_headers"], checks_raw_query: ["raw_query"],
+    checks_response_removal: ["remove_response", "set_cookie"],
     checks_plain: ["plain"], checks_blog_rewrite: ["blog_rewrite"], checks_bypass: ["bypass"],
     checks_bulk_hosts: ["bulk_two", "bulk_three"], checks_strings: ["regex_slash", "strings"],
     checks_https: ["to_https", "to_https_ssl", "http_promo", "ssl_rule"], checks_hosts: ["hosts", "wildcard_dns"],

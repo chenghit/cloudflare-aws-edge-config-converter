@@ -24,7 +24,7 @@ _ce_nostatus = _proc.process_custom_error_rule({"id": "ce", "description": "d", 
 _ce_nostatus_d = _ce_nostatus if isinstance(_ce_nostatus, dict) else _ce_nostatus[0]
 check("#55 inline custom-error (well-formed, no status) -> NON_CONVERTIBLE with inline reason",
       _ce_nostatus_d.get("type") == "non_convertible"
-      and "inline content" in _ce_nostatus_d.get("reason", ""), f"got {_ce_nostatus_d}")
+      and "text of the error page" in _ce_nostatus_d.get("reason", ""), f"got {_ce_nostatus_d}")
 # content-ABSENT custom-error still converts to a NATIVE custom_error_response (the KEPT path):
 # intercept the origin status from the condition, remap via status_code.
 _ce_native = _proc.process_custom_error_rule({"id": "ce", "description": "d",
@@ -200,7 +200,7 @@ else:
     # tests, never this concat). Guards against a future regression that wrongly routes */admin/*
     # through the derived host/path branch.
     check("#58 `*/admin/*` renders via the RECONSTRUCT branch (host+uri concat), redirect emitted",
-          "'https://' + request.headers.host.value + _uri()" in _fujs58
+          "'https://' + request.headers.host.value + _uri(request)" in _fujs58
           and "statusCode: 301" in _fujs58, f"js={_fujs58[:200]}")
 
 print("== FINDING (spine) 59: numeric-geo condition fields → processor NC after the authority flip ==")
@@ -275,7 +275,7 @@ def _rhx61(headers):
             "action_parameters": {"headers": headers}}
 def _st61(op, val): return {"operation": op, "value": val}
 def _has_combo_nc61(r):
-    return any(o.get("type") == "non_convertible" and "wildcard origin with credentials" in o.get("reason", "")
+    return any(o.get("type") == "non_convertible" and "browsers reject this combination" in o.get("reason", "")
                for o in (r if isinstance(r, list) else [r]))
 for _lbl, _hdrs in [
     ("set/set", {"Access-Control-Allow-Origin": _st61("set", "*"),

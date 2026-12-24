@@ -16,6 +16,7 @@ Caching:
 - A path that a rewrite moves into a bypassed path is not cached.
 
 Redirects and rewrites:
+- The query string keeps its order, and `?flag` doesn't become `?flag=`.
 - Bulk redirects: only lists used by an enabled rule are converted. Source URLs with a scheme or an upper-case host match. Items with `subpath_matching` are reported.
 - A redirect from `http://` to `https://` becomes the viewer protocol policy. It caused a redirect loop.
 - Conditions on `http.request.uri` and `http.request.full_uri` include the query string.
@@ -30,15 +31,36 @@ Origins:
 - S3 origins work with rules that read the visitor's country.
 - A rule that sends requests to another S3 bucket is reported. It was dropped as unnecessary.
 
+Request and response headers:
+- Rules that remove `Cookie` or `Set-Cookie`, or set `Set-Cookie`, work. CloudFront Functions keep cookies apart from the other headers: removing them had no effect, and setting one made CloudFront answer with 503. Cache Rules no longer see a `Cookie` header that a header rule removes.
+- A fixed response header, and the removal of one, use the response headers policy if the rule applies to all requests or to paths. They now also work on error responses. `Permissions-Policy` is converted this way.
+- Response header rules for a path apply to the path after a rewrite. With a rewrite from `/` to `/index.html`, the home page missed the headers of `/index.html`.
+- The managed transform that removes `X-Powered-By` is converted.
+- `http.cookie` can be used as a value, for example in a redirect target.
+
 Rules and domains:
 - Host tests with wildcards, `contains`, `starts_with`, `ends_with` and `matches`, and domains with a wildcard DNS record, select the right rules. A host with its own DNS record is not part of the wildcard domain.
 - Domains share a function only if their KeyValueStore data is the same too.
 - Rules of one Cloudflare phase see the original request, not the changes of an earlier rule in the same phase.
+- Conditions on the value of a named header, cookie or query argument are converted: `http.request.headers["x"][0] eq "1"` and `any(http.request.headers["x"][*] eq "1")`. They were reported as not convertible.
+- `a-b.ex.com` and `a.b.ex.com` in one zone get different folder and Terraform names. The second one used to overwrite the first.
 - A missing `User-Agent` or `Referer` counts as "not equal" in a `ne` condition.
 - The managed security headers include `X-XSS-Protection` and `Referrer-Policy`.
 - Rules that use the continent or the EU field no longer stop the run.
 
-The report lists enabled rules that match no converted domain, removed `or` branches, rewrites into another cache behavior, and settings that an old backup doesn't contain. It also warns that CloudFront rejects self-signed and Cloudflare Origin CA certificates on the origin.
+Report:
+- It starts with the answer to "can I deploy this?" and the risks to handle, the worst first: visitors can get data of other visitors, pages stop working, protection is weaker, a function is missing. Each risk says what happens, which rules and domains it affects, how to check it and what to do. The full tables are in the appendix.
+- The first risk is new: CloudFront caches `Set-Cookie` and sends the cookie to other visitors. The converter doesn't remove cookies. The report lists the rules and paths to check, and the fix at the origin.
+- A cache or origin rule is no longer reported for a path where later rules set the same values.
+- The reasons for settings that were not converted are in plain words.
+
+The report also lists enabled rules that match no converted domain, removed `or` branches, rewrites into another cache behavior, and settings that an old backup doesn't contain. It warns that CloudFront rejects self-signed and Cloudflare Origin CA certificates on the origin.
+
+Two problems that only showed up in a real deployment:
+- A function that reads `http.request.uri` and also uses a KeyValueStore answered every request with 503. `cdn-validate-js.py` now rejects this kind of code.
+- `resolve-certs.py` ended without an error and without writing any certificate ARN.
+
+The conversion of a zone with 54 domains takes 24 seconds instead of 210.
 
 The backup script saves the SSL mode, the caching level and the bulk redirect rules. The remaining Lambda@Edge code is gone from the generator and the Terraform module.
 
@@ -104,8 +126,8 @@ Certificate lookup was wrong for any zone with a multi-level subdomain (e.g. `ap
 
 **Root cause**
 - The pipeline generated `data "aws_acm_certificate" { domain = "*.<zone-apex>" }` for every distribution. Two independent failures, both verified live:
-  1. **CloudFront covers an alias by same-level SAN.** A wildcard covers exactly one DNS label — `*.example.com` covers `www.example.com` but NOT the apex and NOT a two-label-deeper `app.eu.example.com`, which needs `*.eu.example.com`. (Live: a cert with SANs `*.a.letsmakeit.link` + `*.eu.a.letsmakeit.link` served HTTPS 200 for `app.eu.a.letsmakeit.link`, matching only via the `*.eu…` SAN — `tls_verify=0`.)
-  2. **The Terraform data source `domain=` matches only a cert's primary DomainName (CN), never its SANs.** (Live: `domain = "*.eu.a.letsmakeit.link"` — a SAN but not the CN — errored `reading ACM Certificates: empty result`; the CN value matched.) So a merged cert or any multi-level subdomain silently failed `terraform plan`. Guessing the domain a level deeper wouldn't help — it would just miss the CN of a merged cert instead.
+  1. **CloudFront covers an alias by same-level SAN.** A wildcard covers exactly one DNS label — `*.example.com` covers `www.example.com` but NOT the apex and NOT a two-label-deeper `app.eu.example.com`, which needs `*.eu.example.com`. (Live: a cert with SANs `*.example.com` + `*.eu.example.com` served HTTPS 200 for `app.eu.example.com`, matching only via the `*.eu…` SAN — `tls_verify=0`.)
+  2. **The Terraform data source `domain=` matches only a cert's primary DomainName (CN), never its SANs.** (Live: `domain = "*.eu.example.com"` — a SAN but not the CN — errored `reading ACM Certificates: empty result`; the CN value matched.) So a merged cert or any multi-level subdomain silently failed `terraform plan`. Guessing the domain a level deeper wouldn't help — it would just miss the CN of a merged cert instead.
 
 **Fix — ARN-first certificate discovery** (`cdn_common.py`, `cdn-parse-dns.py`, `cdn-generate-tf-scaffold.py`)
 - Two pure functions in `cdn_common.py`, both validated against the real cert's SANs and CloudFront's live behavior: `derive_cert_domain(host)` gives the same-level SAN a host needs (`app.eu.example.com` → `*.eu.example.com`; apex → exact self; `*.x` unchanged), and `cert_covers(cert_names, host)` applies CloudFront's exact-or-same-level-wildcard rule.
@@ -117,7 +139,7 @@ Certificate lookup was wrong for any zone with a multi-level subdomain (e.g. `ap
 
 **Not touched — rule match/action for multi-level hosts was already correct.** Verified with the real modules: routing (`hostname_matches` is suffix-based), host-condition stripping (eq/in/ne/wildcard stripped, `matches`/`contains`/`len` kept as live predicates), and JS rendering (`host === '…'`, `endsWith('.eu.example.com')`, regex, `full_uri` host∧path, bulk-redirect subdomain walk) all handle 4-level hosts regardless of depth. The bug was confined to certificate discovery.
 
-Verified: full pipeline on a 4-level domain → generated `resolve-certs.py` filled the real ARN by SAN coverage → `terraform apply` created the distribution → `curl https://pipeline.eu.a.letsmakeit.link/` returned **HTTPS 200 with `tls_verify=0`**, served by the SAN-covered cert through CloudFront. New `test/test_cert_coverage.py` (pure-function + mixed 3/4/5-label e2e) plus the existing CDN/WAF regression suites all pass.
+Verified: full pipeline on a 4-level domain → generated `resolve-certs.py` filled the real ARN by SAN coverage → `terraform apply` created the distribution → `curl https://pipeline.eu.example.com/` returned **HTTPS 200 with `tls_verify=0`**, served by the SAN-covered cert through CloudFront. New `test/test_cert_coverage.py` (pure-function + mixed 3/4/5-label e2e) plus the existing CDN/WAF regression suites all pass.
 
 ## 2026-07-12
 

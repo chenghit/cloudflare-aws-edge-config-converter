@@ -11,6 +11,7 @@ CONTEXT string assembled into self-contradiction. Centralizing the envelope
 (stream, SPEC line, field order, multi-line indentation, STATUS→exit mapping)
 fixes all of those in one place and stops the next one.
 """
+import functools
 import json
 import os
 import sys
@@ -35,9 +36,9 @@ QUOTA_TAGS = (QUOTA_RAISE, QUOTA_REDESIGN)
 # exactly ONE DNS label — `*.example.com` covers `a.example.com` but NOT the apex
 # `example.com` (zero labels) NOR a two-label host `a.b.example.com`. This is the
 # TLS/RFC-6125 rule AWS enforces; VERIFIED LIVE (2026-08): a distribution with
-# alias `app.eu.a.letsmakeit.link` and a cert whose SANs were `*.a.letsmakeit.link`
-# + `*.eu.a.letsmakeit.link` served HTTPS 200 with tls_verify=0 — the request host
-# matched ONLY via the `*.eu…` SAN, since the `*.a…` SAN (one level up) does not
+# alias `app.eu.example.com` and a cert whose SANs were `*.example.com`
+# + `*.eu.example.com` served HTTPS 200 with tls_verify=0 — the request host
+# matched ONLY via the `*.eu…` SAN, since the `*.example.com` SAN (one level up) does not
 # cover a two-label-deeper host.
 #
 # NOTE the split of responsibilities that this whole cert rework rests on, also
@@ -63,18 +64,18 @@ def derive_cert_domain(hostname, zone_name=None):
         example.com        → example.com        (apex: a wildcard one level up
                                                  does NOT cover the apex — it
                                                  needs an exact SAN of itself)
-      zone a.letsmakeit.link (a delegated/registered zone whose apex has 3+
+      zone shop.example.com (a delegated/registered zone whose apex has 3+
       labels — a plain label count can't spot it):
-        a.letsmakeit.link     → a.letsmakeit.link   (apex → exact self, NOT
-                                                     *.letsmakeit.link, which is a
-                                                     different registrable domain)
-        www.a.letsmakeit.link → *.a.letsmakeit.link
+        shop.example.com     → shop.example.com   (apex → exact self, NOT
+                                                   *.example.com, which
+                                                   belongs to another zone)
+        www.shop.example.com → *.shop.example.com
       *.example.com → *.example.com (already a wildcard: unchanged)
 
     Apex detection is by `hostname == zone_name`, NOT by label count — a zone
-    apex can have any number of labels (example.co.uk, a.letsmakeit.link), and
-    label-counting mis-derived those to a public-suffix wildcard (*.co.uk /
-    *.letsmakeit.link) that ACM won't issue and that would span other zones.
+    apex can have any number of labels (example.co.uk, shop.example.com), and
+    label-counting mis-derived those to *.co.uk, which ACM won't issue, or to
+    *.example.com, which spans other zones.
     `zone_name` is the Cloudflare zone the host lives in (its apex); pass it
     whenever known. Without it, fall back to "2-label host = apex", correct for
     the common example.com case but blind to multi-label apexes."""
@@ -174,6 +175,7 @@ def _glob_accepts(pattern, states):
     return len(pattern) in _glob_closure(pattern, states)
 
 
+@functools.lru_cache(maxsize=None)
 def pattern_contains(outer, inner):
     """True iff EVERY path matching glob `inner` also matches glob `outer`
     (language containment P_inner ⊆ P_outer). Patterns are over the CloudFront glob
@@ -207,6 +209,7 @@ def pattern_contains(outer, inner):
     return True
 
 
+@functools.lru_cache(maxsize=None)
 def patterns_overlap(a, b):
     """True iff SOME path matches BOTH glob patterns (P_a ∩ P_b ≠ ∅). EXACT for the
     `*`/`?` language (validated vs brute force in the test suite). Used to decide
@@ -250,6 +253,30 @@ def op_runs_on_behavior(scope, bp):
     if pattern_contains(bp, scope):
         return False
     return patterns_overlap(scope, bp)
+
+
+def rewrite_target_pattern(lowered):
+    """A pattern for the paths a rewrite can produce, or None when its start isn't fixed."""
+    if not lowered:
+        return None
+    if lowered["kind"] == "literal":
+        return lowered["value"]
+    node = lowered["ast"]
+    args = node.get("args") or [{}]
+    if node.get("func") == "concat":
+        text = args[0].get("value") if args[0].get("type") == "literal" else ""
+    elif node.get("func") in ("regex_replace", "wildcard_replace"):
+        text = args[2].get("value", "").split("$")[0]
+    else:
+        return None
+    return text + "*" if str(text).startswith("/") else None
+
+
+def path_rewrites(ir):
+    """(pattern of the original paths, pattern of the new paths or None) of each path rewrite."""
+    return [(op["scope_pattern"], rewrite_target_pattern(op["params"]["path_lowered"]))
+            for b in ir["cache_behaviors"] for op in b["viewer_request_ops"]
+            if op["type"] == "rewrite" and op["params"].get("path_lowered")]
 
 
 def _bad_source_key(k):

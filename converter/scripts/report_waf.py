@@ -5,7 +5,7 @@ import re
 import shlex
 from collections import Counter
 
-from report_blocks import (Data, Mono, code, details, heading, items, long_table, names,
+from report_blocks import (Data, Mono, code, collapsed, details, heading, items, long_table, names,
                            note, para, table)
 
 SECTIONS = (("ip_access_rules", "IP access"), ("custom_rules", "Custom"),
@@ -101,7 +101,7 @@ def results(waf, verify_script):
     counts = {label: Counter() for _, label in SECTIONS}
     for label, rule in rules(waf):
         counts[label][rule.get("convertibility", "yes")] += 1
-    out = [heading(3, "Rules"),
+    out = [heading(3, "WAF rules"),
            table(["Cloudflare rules", "Converted", "Partly converted", "Not converted"],
                  [[label, c["yes"], c["partial"], c["no"]] for label, c in counts.items()]),
            para("Disabled Cloudflare rules are not converted and not counted.")]
@@ -153,9 +153,9 @@ def _not_converted(waf):
         for n in notes[r["id"]]:
             groups.setdefault((n.get("field", ""), n.get("reason", ""), n.get("aws_equivalent", ""),
                                n.get("manual_action", "")), []).append(r["name"])
+    rows = [[names(r, 6), Mono(f), reason, aws, todo] for (f, reason, aws, todo), r in groups.items()]
     out += [para("These rules are missing on AWS. Decide for each one whether you need to create it by hand."),
-            table(["Rules", "Field", "Reason", "Closest AWS option", "What to do"],
-                  [[names(r), Mono(f), reason, aws, todo] for (f, reason, aws, todo), r in groups.items()])]
+            collapsed("reasons", rows, table(["Rules", "Field", "Reason", "Closest AWS option", "What to do"], rows))]
     shown = [[Data(r["name"]), Mono(r["expression"])] for r in missing if r.get("expression")]
     if shown:
         out.append(details("Show the Cloudflare expressions of these rules", table(["Rule", "Expression"], shown)))
@@ -168,14 +168,14 @@ def _pruned(waf):
     if not partial:
         return out + [para("None.")]
     notes = notes_by_rule(waf)
+    rows = [[Data(r.get("name", "")), label, Data(r.get("action", "")), Mono(r.get("non_convertible_reason", "")),
+             "; ".join(dict.fromkeys(n.get("aws_equivalent", "") for n in notes[r["id"]])),
+             Mono(r.get("expression", ""))] for label, r in partial]
     return out + [
         para("AWS WAF has no match for some Cloudflare fields. The converter removed those terms and kept the rest of the "
              "rule, so each rule below matches different traffic than it did on Cloudflare. "
              "**Review every rule in this table before you deploy.**"),
-        table(["Rule", "Type", "Action", "Removed", "Closest AWS option", "Cloudflare expression"],
-              [[Data(r.get("name", "")), label, Data(r.get("action", "")), Mono(r.get("non_convertible_reason", "")),
-                "; ".join(dict.fromkeys(n.get("aws_equivalent", "") for n in notes[r["id"]])),
-                Mono(r.get("expression", ""))] for label, r in partial]),
+        collapsed("rules", rows, table(["Rule", "Type", "Action", "Removed", "Closest AWS option", "Cloudflare expression"], rows)),
         details("How removing a term changes a rule",
                 para("`X` is the removed term. Inside an `and`, the converter removes the whole bracket that contains `X`."),
                 table(["Expression", "What the rule matches now"], [
@@ -216,7 +216,7 @@ def _notes(waf):
         out += [heading(3, "Converted rules with small differences", "waf-differences"), long_table(["Rule", "Difference"], rows, "differences")]
     found = [w for w in warnings(waf) if w not in match_warnings(waf)]
     if found:
-        out += [heading(3, "WAF warnings"), long_table(["Warning"], [[w] for w in found], "warnings")]
+        out += [heading(3, "WAF messages", "waf-messages"), collapsed("messages", found, table(["Message"], [[w] for w in found]))]
     kind = waf["ir"].get("url_normalization")
     out.append(heading(3, "URL path normalization"))
     if waf["ir"].get("url_normalization_note"):

@@ -29,7 +29,13 @@ CDN pipeline 把以下 Cloudflare 规则类型转换为 CloudFront 等价物：
 
 函数每百万次请求收费 0.10 美元。如果源站给静态文件、页面和 API 响应都发了正确的 `Cache-Control`，就不需要这个判断。把某个域名的 Terraform 变量 `cloudflare_default_caching` 设成 `false`，就关掉了。只为这个判断挂函数的 behavior 会去掉函数，缓存多久由源站的 `Cache-Control` 决定。关掉能省函数费用的域名，`migration-report.html` 里有清单。
 
-响应里带 `Set-Cookie` 的文件，Cloudflare 默认不缓存。CloudFront 会缓存，还会把同一个 cookie 发给所有访客。静态文件不要设 cookie，要设就同时发 `Cache-Control: no-store`。
+响应里带 `Set-Cookie` 的文件，Cloudflare 默认不缓存。CloudFront 会缓存，还会把同一个 cookie 发给所有访客。Cache Rule 只写 `cache: true`、不设 edge TTL 时，它管到的页面和 API 响应也是这样。Cache Rule 设了 edge TTL 的，Cloudflare 会删掉 cookie 再缓存，CloudFront 会留着。
+
+工具不会删 cookie。哪些规则、路径和域名要检查，`migration-report.html` 里有清单。切 DNS 之前，在源站改好，三种办法选一种：
+
+- 这些响应不设 cookie。
+- 响应头加上 `no-cache="Set-Cookie"`，例如 `Cache-Control: max-age=600, no-cache="Set-Cookie"`。CloudFront 照样缓存，但不存 cookie。规则设了 edge TTL 时也有效。
+- 发 `Cache-Control: no-store` 或 `private`，响应就不缓存。规则设了 edge TTL 时无效。
 
 ### 缓存键和 `Authorization`
 
@@ -49,14 +55,22 @@ CloudFront 用什么协议回源，看 Cloudflare 的 SSL 模式：Off 和 Flexi
 
 只转换已启用的批量重定向规则用到的列表。开了 `subpath_matching` 的条目，还有只针对 `http://` 的条目，不转换，会写进报告。2026-12-24 之前的备份里没有这些规则，工具会转换全部列表，并在报告里说明。
 
+### 响应头
+
+删除响应头，或者把它设成固定值，只要规则管全部请求或某些路径，就写进 Response Headers Policy。源站返回错误时，policy 照样生效。其他规则（按 header 或 cookie 判断、动态值、CORS header）写进 viewer-response 函数。源站返回 400 或更高的状态码时，CloudFront 不运行这个函数，响应头保持源站发来的样子。报告会标出这些规则。固定值的安全响应头（HSTS、`X-Frame-Options`、`X-Content-Type-Options`、`Referrer-Policy`、`Content-Security-Policy`、`X-XSS-Protection`）例外：条件不是路径时，不转换，只写进报告。
+
+- 删除 `Server` 或 `Date`：源站的值会去掉，但 CloudFront 会加上自己的。
+- 设置 `Set-Cookie`：值必须是 `name=value; Path=/` 这样的固定文本。响应里原有的 cookie 会全部换掉。
+- 每个账号默认最多 20 个自定义 response headers policy，每个 policy 最多 10 个自定义 header。超了，运行时会提醒。
+
 ### 条件式缓存绕过（cache bypass）
 
 CloudFront 没有请求时“跳过缓存”的开关。缓不缓存由 behavior 上的 cache policy 定死，而 behavior 只按路径选择，不看 cookie、header 和 query。Cloudflare 的 Cache Rule 却可以按条件 bypass 缓存，例如带 `wordpress_logged_in` cookie 时，或者 `?test=true`。转换这类规则时，工具会生成 viewer-request CloudFront Function，给匹配的请求注入 `x-cf-cache-bypass` header。这个 header 的值每个请求都不同，并且算进 cache key。于是每个匹配请求的 cache key 都是唯一的，必然 miss，必然回源。这是强制 **miss**，不是真正的跳过：响应仍会存下来，只是存在永不复用的一次性 key 下。对访客来说，效果完全一致。
 
-支持的 bypass 条件：能在边缘计算的字段都可以，包括整个 cookie 字符串（`http.cookie`）、query / user-agent / path 子串、method、referer，以及 geo/device 的 `CloudFront-Viewer-*` 字段。具名的 cookie、header、query 参数只能判断有没有，例如 `len(http.request.cookies["name"]) > 0`。bypass 条件和其他所有规则类型共用同一个 CFF 条件渲染器，别处能转的这里都能转。
+支持的 bypass 条件：能在边缘计算的字段都可以，包括整个 cookie 字符串（`http.cookie`）、query / user-agent / path 子串、method、referer，以及 geo/device 的 `CloudFront-Viewer-*` 字段。具名的 cookie、header、query 参数有三种写法能转：判断有没有（`len(http.request.cookies["name"]) > 0`）、比较第一个值（`http.request.cookies["name"][0] eq "v"`）、比较任意一个值（`any(http.request.cookies["name"][*] eq "v")`）。bypass 条件和其他所有规则类型共用同一个 CFF 条件渲染器，别处能转的这里都能转。
 
 注意：
-- 比较具名 cookie、header、query 参数的值，**不**转换。`http.request.cookies["x"][0] eq "v"` 和 `any(http.request.cookies["x"][*] == "v")` 都不行。cookie 可以改写成 `http.cookie contains "x=v"`，这种能转。工具会报告为 non-convertible，不去猜它的意图。
+- `[0]` 以外的下标、`all(...)`、`any(...)` 里放多个比较，都**不**转换。工具会报告为 non-convertible，不去猜它的意图。
 - bypass 在哪些 behavior 上运行，哪些 behavior 就多一次 CFF 调用开销。它会写入 cache key，所以匹配的请求还会留下一次性缓存条目。这些条目无害，永不复用，会自然过期淘汰。
 
 ### 源站转发与 Host 覆盖
@@ -79,7 +93,7 @@ Cloudflare 把完整请求转发给源站。CloudFront 会剥掉所有不在 cac
 | Snippets | 跑在 Cloudflare V8 runtime 上的 JavaScript 代码。虽然 Snippets 不能用存储绑定（KV、D1、R2、DO），但可以用 `fetch()`（子请求）、`HTMLRewriter` 和 `request.body`。这些在 CloudFront Functions 中都不可用。只操作 headers、URL 和 cookies 的 Snippets 理论上可以转换，但 Cloudflare 的声明式规则类型（Redirect Rules、Transform Rules 等）已经覆盖这些用例，本工具会转换这些规则。用了 `fetch()`、`HTMLRewriter` 或 body 访问的 Snippets 需要 Lambda@Edge。 | 逐个评估每个 Snippet。简单的 header/URL 逻辑 → CloudFront Functions。`fetch()` 或 `HTMLRewriter` → Lambda@Edge。`request.cf.botManagement` → AWS WAF Bot Control。 |
 | Workers | 带完整 Cloudflare 平台绑定（KV、Durable Objects、R2、D1、Queues 等）的 TypeScript/JavaScript。任意业务逻辑，需要理解意图才能重写。 | Lambda@Edge 处理请求/响应。复杂的 Workers 可能需要 CloudFront 后面挂独立 Lambda，或完全重写应用。 |
 | URL Normalization | CloudFront 没有这个设置。它在选择 cache behavior 时会自己规范化路径。 | WAF 规则改用 text transformation，见 [WAF 规则里的 URL 路径规范化](#waf-规则里的-url-路径规范化) |
-| Managed Transforms（True-Client-IP 和 security headers 除外） | Cloudflare 专有功能。 | CloudFront 原生等价物（如果有的话） |
+| Managed Transforms（True-Client-IP、删除 `X-Powered-By` 和 security headers 除外） | Cloudflare 专有功能。 | CloudFront 原生等价物（如果有的话） |
 | Trace | Cloudflare 专有测试功能。 | CloudWatch Logs、CloudFront real-time logs |
 
 ### 可转换规则类型中无法映射的设置
@@ -148,7 +162,7 @@ CloudFront path patterns 只支持 `*` 和 `?` 通配符，不支持 regex。当
 - **Cache Rules**（TTL / cache-key 设置）：cache 设置作用于某个具体 behavior 的 cache policy，所以规则的范围必须能用该 behavior 的 path pattern 表达。表达不了的（regex、多字段 AND、取反 path）会记录并报告为 **non-convertible**。
 - **其他规则类型**（redirect、rewrite、header transform、cache **bypass**）：在 CloudFront Function 里运行，函数会逐请求计算完整条件。它们落在默认 `"*"` behavior，条件渲染进 CFF JS（基于 `request.uri` 匹配）。regex/复杂 path 仍然有效，只是没有独立的 cache behavior。
 
-CloudFront 按 rewrite 之前的路径选 cache behavior，Cloudflare 的 Cache Rules 看的是 rewrite 之后的路径。如果新路径属于另一个 cache behavior，报告会写出是哪条 rewrite 规则。
+CloudFront 按 rewrite 之前的路径选 cache behavior，Cloudflare 的 Cache Rules 看的是 rewrite 之后的路径。如果新路径属于另一个 cache behavior，报告会写出是哪条 rewrite 规则。响应头规则和 Cloudflare 一样，看 rewrite 之后的路径：涉及 rewrite 的，写进 viewer-response 函数。
 
 ### 不可转换项的处理方式
 

@@ -295,6 +295,28 @@ def test_end_to_end():
         check("R7-F1: remove_arn raises (not swallows) a non-ENOENT delete failure",
               raised, "remove_arn returned normally on a read-only dir")
 
+        # Run the script itself, with a boto3 stub: every domain gets its ARN file.
+        box = os.path.join(tmp, "box")
+        for sub in ("stub/botocore", "terraform/domains"):
+            os.makedirs(os.path.join(box, sub))
+        with open(os.path.join(box, "stub", "boto3.py"), "w") as f:
+            f.write("names = " + repr(sorted({d["cert_domain"] for d in ns["DOMAINS"]})) + """
+class client:
+    def __init__(self, *a, **k): pass
+    def get_paginator(self, name): return self
+    def paginate(self, **k): return [{"CertificateSummaryList": [{"CertificateArn": "arn:test"}]}]
+    def describe_certificate(self, **k): return {"Certificate": {"SubjectAlternativeNames": names}}
+""")
+        with open(os.path.join(box, "stub", "botocore", "exceptions.py"), "w") as f:
+            f.write("class ClientError(Exception): pass\n")
+        shutil.copy(resolver, os.path.join(box, "terraform"))
+        p = subprocess.run([sys.executable, os.path.join(box, "terraform", "resolve-certs.py")],
+                           env={**os.environ, "PYTHONPATH": os.path.join(box, "stub")}, capture_output=True, text=True)
+        written = [d["san"] for d in ns["DOMAINS"] if os.path.exists(
+            os.path.join(box, "terraform", "domains", d["san"], "certs.auto.tfvars.json"))]
+        check("running the resolver writes an ARN file for every domain",
+              p.returncode == 0 and len(written) == len(ns["DOMAINS"]), (p.returncode, written, p.stderr[-300:]))
+
         # R7-F2: concurrent runs are serialized by an exclusive lock — a second
         # resolver whose lock is already held must fail fast (exit 1), before any
         # ACM call or file mutation, rather than race the read->delete->write.

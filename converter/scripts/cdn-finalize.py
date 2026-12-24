@@ -670,14 +670,10 @@ def build_summary(all_irs, manifest, shadow_warnings, skipped_domains, csp_quota
         if len(sample) > 5:
             paths += f" (+{len(sample) - 5} more)"
         all_warnings.append(
-            f"CFF zone-wide association ({len(cff_no_ops)} domains): these domains have a "
-            f"zone-wide rule (no path condition — bulk redirects / header transforms), so the "
-            f"shared CFF is attached to every behavior, including path behaviors with no rule of "
-            f"their own (e.g. {paths}). This is required to replicate Cloudflare's zone-wide scope "
-            f"and adds CFF invocation cost ($0.10/million requests) on those paths. Behaviors NOT "
-            f"covered by a zone-wide rule already carry no CFF. To trim further, delete a "
-            f"behavior's function_associations block in main.tf — but the zone-wide redirects / "
-            f"header mutations will then no longer apply to that path."
+            f"{len(cff_no_ops)} domains have a rule without a path condition, for example a bulk redirect or a header "
+            f"rule. Their CloudFront Function therefore runs on every cache behavior, also on those without a rule of "
+            f"their own ({paths}). This costs $0.10 per million requests. If these paths don't need the rule, delete "
+            f"the `function_associations` block of the behavior in `main.tf`."
         )
 
     # Summary facts for the pipeline's final ---RESULT--- (the last step,

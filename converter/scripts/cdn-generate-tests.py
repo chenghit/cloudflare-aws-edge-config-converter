@@ -21,7 +21,7 @@ from cdn_expr_parser import iter_condition_children
 MAX_BULK_REDIRECT_TESTS = 10
 
 
-def generate_test_script(ir):
+def generate_test_script(ir, policies):
     """Generate test script content for a single domain."""
     meta = ir["metadata"]
     hostname = meta["hostname"]
@@ -95,6 +95,12 @@ def generate_test_script(ir):
                     "name": f"origin override: {desc}",
                     "note": "Verify response comes from expected origin backend",
                 })
+
+        policy = policies.get(beh.get("response_headers_policy_id"), {}).get("config", {})
+        for name in policy.get("remove_headers", []):
+            if name not in ("server", "date"):   # CloudFront adds its own
+                tests.append({"name": f"response header removed: {name} ({pp})",
+                              "path": _path_from_pattern(pp), "expect_no_response_header": name})
 
         # viewer_response_ops
         for op in beh.get("viewer_response_ops", []):
@@ -533,13 +539,15 @@ def main():
         print(f"ERROR: no final IR files in {final_dir}", file=sys.stderr)
         sys.exit(1)
 
+    with open(os.path.join(output_dir, "ir", "dedup_manifest.json")) as f:
+        policies = json.load(f)["policies"]
     for jf in json_files:
         with open(jf) as f:
             ir = json.load(f)
         san = ir["metadata"]["sanitized_name"]
         hostname = ir["metadata"]["hostname"]
 
-        script = generate_test_script(ir)
+        script = generate_test_script(ir, policies)
         out_path = os.path.join(tf_dir, san, "test-cdn-rules.py")
         with open(out_path, "w") as f:
             f.write(script)

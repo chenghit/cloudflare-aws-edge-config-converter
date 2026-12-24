@@ -275,7 +275,7 @@ _resp_add = _proc.process_response_header_transform(
     _hdr_rule("X-Custom", {"operation": "add", "value": "x"}), {}, "response")
 check("#36 response add still NON_CONVERTIBLE (detailed RHP-set-only reason)",
       _status_of(_resp_add) == "NON_CONVERTIBLE"
-      and "set-only" in (_resp_add[0].get("reason", "") if _resp_add else ""))
+      and "can only replace the header" in (_resp_add[0].get("reason", "") if _resp_add else ""))
 # controls: request set / remove still convert EXACT.
 check("#36 request set still EXACT",
       _status_of(_proc.process_request_header_transform(
@@ -790,7 +790,9 @@ def _render_and_run(expr, context, host, querystring=None):
         return "{value:" + _js2.dumps(v) + "}"
     qs_obj = "{}" if querystring is None else \
         "{" + ",".join(_js2.dumps(k) + ":" + _qval(v) for k, v in querystring.items()) + "}"
-    request_js = "{headers:{host:{value:" + _js2.dumps(host) + "}}, querystring:" + qs_obj + "}"
+    raw = "&".join(f"{k}={x}" for k, v in (querystring or {}).items() for x in (v if isinstance(v, list) else [v]))
+    request_js = ("{headers:{host:{value:" + _js2.dumps(host) + "}}, querystring:" + qs_obj
+                  + ", rawQueryString:()=>" + _js2.dumps(raw) + "}")
     src = (f"{_QS_HELPER}\n"
            f"const request={request_js};"
            f"const event={{viewer:{{ip:'1.2.3.4'}}}};"
@@ -941,7 +943,7 @@ else:
           _rout.returncode == 0 and _js44.loads(_rout.stdout) == "https://x/p",
           f"rc={_rout.returncode} out={_rout.stdout!r} err={_rout.stderr[:120]}")
 
-    # rewrite clear-query: processor → JSON → generator → Node (querystring becomes {}).
+    # rewrite clear-query: processor → JSON → generator → Node (querystring becomes '').
     _wop = _proc_json_gen(lambda r, i, p: _proc.process_rewrite_rule(r, i, p),
                           {"id": "w", "description": "t", "expression": "true", "action": "rewrite",
                            "action_parameters": {"uri": {"query": {"value": ""}}}})
@@ -952,7 +954,7 @@ else:
     _wsrc = ("const request={uri:'/p', querystring:{a:{value:'1'}}, headers:{host:{value:'h'}}};\n"
              + _wbody + "\nprocess.stdout.write(JSON.stringify(Object.keys(request.querystring)));")
     _wout = _subprocess.run([_NODE2, "-e", _wsrc], capture_output=True, text=True, timeout=20)
-    check("#44 rewrite clear-query full chain → querystring cleared to {}",
+    check("#44 rewrite clear-query full chain → querystring is empty",
           _wout.returncode == 0 and _js44.loads(_wout.stdout) == [],
           f"rc={_wout.returncode} out={_wout.stdout!r} err={_wout.stderr[:120]}")
 
